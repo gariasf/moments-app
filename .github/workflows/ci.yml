@@ -84,6 +84,8 @@ jobs:
           mounts=$(curl --fail --silent http://localhost:8080/api/mounts)
           echo "$mounts"
           test "$mounts" = '[{"path":"","access":"read-only","want":"read-only"},{"path":"Downloads/metube","access":"writable","want":"writable"},{"path":"Moments","access":"writable","want":"writable"}]'
+      - name: Check TLS roots
+        run: docker exec moments test -s /etc/ssl/certs/ca-certificates.crt
       # A Save, as the Trimmer makes one, of a clip the image's FFmpeg makes in
       # MeTube's folder, its AC-3 converted, without a GPU. Once the server lists
       # no Save, the Moment is all the Moments folder holds.

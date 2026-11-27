@@ -26,7 +26,7 @@ WORKDIR /src
 # driver for the GPU.
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 RUN apt-get update -qq \
-	&& apt-get install -qq -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 intel-media-va-driver=25.2.3+dfsg1-1 >/dev/null \
+	&& apt-get install -qq -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 intel-media-va-driver=25.2.3+dfsg1-1 ca-certificates=20250419+deb13u1 >/dev/null \
 	&& rm -rf /var/lib/apt/lists/*
 COPY --from=server /moments /usr/local/bin/moments
 # Files' user, so what Moments writes in Home stays editable from Files.
