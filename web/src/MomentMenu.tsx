@@ -1,10 +1,12 @@
 import {
 	Download,
 	Ellipsis,
+	Link2,
 	ListMinus,
 	ListPlus,
 	Pencil,
 	Play,
+	Scissors,
 	Trash2,
 } from "lucide-react";
 import { useState } from "react";
@@ -33,36 +35,48 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-
-async function send(url: string, init: RequestInit) {
-	const response = await fetch(url, init);
-	if (!response.ok) throw new Error((await response.text()).trim());
-	return response;
-}
+import { ShareDialog } from "./ShareDialog";
+import { useShell } from "./Shell";
+import { endsText, liveLinks, plural, type ShareLink } from "./shareLinks";
 
 export function MomentMenu({
 	title,
 	queued,
 	onPlay,
 	onToggleQueue,
+	onRetrim,
+	retrimOnItsWay = false,
+	saved,
+	links = [],
 	onChanged,
 }: {
 	title: string;
+	retrimOnItsWay?: boolean;
+	saved: boolean;
+	links?: ShareLink[];
 	queued: boolean;
 	onPlay: () => void;
 	onToggleQueue: () => void;
+	onRetrim?: () => void;
 	onChanged: (renamedTo?: string) => void;
 }) {
-	const [dialog, setDialog] = useState<"rename" | "delete">();
+	const [dialog, setDialog] = useState<"rename" | "delete" | "share">();
+	const { sharingSetUp } = useShell();
 	const [problem, setProblem] = useState("");
 	const [busy, setBusy] = useState(false);
 	const momentUrl = `/api/moments/${encodeURIComponent(title)}`;
+	const live = liveLinks(links);
 
 	async function change(init: RequestInit) {
 		setBusy(true);
 		setProblem("");
 		try {
-			const response = await send(momentUrl, init);
+			const response = await fetch(momentUrl, init);
+			if (init.method === "DELETE" && response.status === 503)
+				throw new Error(
+					"Not deleted. Cloudflare can't be reached, so its share links would keep playing. Try again once the internet is back.",
+				);
+			if (!response.ok) throw new Error((await response.text()).trim());
 			setDialog(undefined);
 			onChanged(
 				init.method === "PATCH" ? (await response.json()).title : undefined,
@@ -74,7 +88,7 @@ export function MomentMenu({
 		}
 	}
 
-	const showDialog = (shown: "rename" | "delete") => {
+	const showDialog = (shown: "rename" | "delete" | "share") => {
 		setProblem("");
 		setDialog(shown);
 	};
@@ -108,6 +122,35 @@ export function MomentMenu({
 						Rename
 					</DropdownMenuItem>
 					<DropdownMenuItem
+						disabled={!onRetrim || retrimOnItsWay}
+						onClick={onRetrim}
+					>
+						<Scissors />
+						Re-trim
+						{(!onRetrim || retrimOnItsWay) && (
+							<span className="text-xs">
+								· {onRetrim ? "one is on its way" : "not saved by Moments"}
+							</span>
+						)}
+					</DropdownMenuItem>
+					{sharingSetUp && (
+						<DropdownMenuItem
+							disabled={!saved}
+							onClick={() => showDialog("share")}
+						>
+							<Link2 />
+							Share
+							{!saved && (
+								<span className="text-xs">· not saved by Moments</span>
+							)}
+							{live.length > 0 && (
+								<span className="text-muted-foreground text-xs">
+									· {live.length} live
+								</span>
+							)}
+						</DropdownMenuItem>
+					)}
+					<DropdownMenuItem
 						render={<a href={`${momentUrl}/file?download`} download />}
 					>
 						<Download />
@@ -116,10 +159,14 @@ export function MomentMenu({
 					<DropdownMenuSeparator />
 					<DropdownMenuItem
 						variant="destructive"
+						disabled={retrimOnItsWay}
 						onClick={() => showDialog("delete")}
 					>
 						<Trash2 />
 						Delete
+						{retrimOnItsWay && (
+							<span className="text-xs">· after its re-trim</span>
+						)}
 					</DropdownMenuItem>
 				</DropdownMenuContent>
 			</DropdownMenu>
@@ -172,6 +219,16 @@ export function MomentMenu({
 				</DialogContent>
 			</Dialog>
 
+			<ShareDialog
+				title={title}
+				open={dialog === "share"}
+				onOpenChange={(isOpen) => {
+					if (isOpen) return;
+					setDialog(undefined);
+					onChanged();
+				}}
+			/>
+
 			<AlertDialog
 				open={dialog === "delete"}
 				onOpenChange={(isOpen) => !isOpen && setDialog(undefined)}
@@ -183,6 +240,12 @@ export function MomentMenu({
 							“{title}” is deleted from Home/Moments. This can't be undone.
 						</AlertDialogDescription>
 					</AlertDialogHeader>
+					{live.length > 0 && (
+						<p className="flex gap-2 rounded-md bg-muted px-3 py-2 text-sm">
+							<Link2 className="mt-0.5 size-4 shrink-0" />
+							<span>{endsText(live)}</span>
+						</p>
+					)}
 					{problem && (
 						<p role="alert" className="text-destructive text-sm">
 							{problem}
@@ -195,7 +258,11 @@ export function MomentMenu({
 							disabled={busy}
 							onClick={() => change({ method: "DELETE" })}
 						>
-							Delete
+							{live.length === 0
+								? "Delete"
+								: busy
+									? "Revoking its links…"
+									: `Delete and end ${plural(live.length, "share link")}`}
 						</Button>
 					</AlertDialogFooter>
 				</AlertDialogContent>

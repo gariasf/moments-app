@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Play check</title>
+		<link rel="icon" href="data:," />
+		<style>
+			body {
+				margin: 0;
+			}
+			iframe {
+				border: 0;
+				width: 100vw;
+				height: 100vh;
+			}
+		</style>
+		<script>
+			function post(body) {
+				const engine = new URLSearchParams(location.search).get("engine");
+				return fetch(`/results?engine=${engine}`, { method: "POST", body: JSON.stringify(body) });
+			}
+			addEventListener("error", (event) => post({ error: `the page threw ${event.message}` }));
+			addEventListener("unhandledrejection", (event) => post({ error: `the page threw ${event.reason}` }));
+		</script>
+	</head>
+	<body>
+		<iframe id="app" title="Moments"></iframe>
+		<script type="module">
+			const params = new URLSearchParams(location.search);
+			const title = params.get(params.get("engine"));
+			const loopsBeforeHiding = Number(params.get("loopsBeforeHiding"));
+			const loopsBeforeClosing = Number(params.get("loopsBeforeClosing"));
+			const hiddenMs = Number(params.get("hiddenMs"));
+			const frame = document.getElementById("app");
+			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+			async function until(what, timeoutMs, check) {
+				for (const deadline = Date.now() + timeoutMs; ; await sleep(100)) {
+					const value = check();
+					if (value) return value;
+					if (Date.now() > deadline) throw new Error(`no ${what} in ${timeoutMs} ms`);
+				}
+			}
+
+			function open(address) {
+				const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+				frame.src = address;
+				return loaded;
+			}
+
+			const tiles = () => [...frame.contentDocument.querySelectorAll(`button[aria-label="Play ${title}"]`)];
+
+			async function setHidden(hidden) {
+				if (window.webkit) await window.webkit.messageHandlers.setHidden.postMessage(hidden);
+				else window.setHidden(String(hidden));
+				await until(hidden ? "hidden page" : "visible page", 5000, () => document.hidden === hidden);
+			}
+
+			await open("/");
+			const prototype = frame.contentWindow.HTMLMediaElement.prototype;
+			const play = prototype.play;
+			prototype.play = function () {
+				this.muted = true;
+				return play.call(this);
+			};
+			const tile = await until(`tile of ${title} in the Library`, 15_000, () => tiles()[0]);
+			tile.click();
+			const video = await until("player", 5000, () => frame.contentDocument.querySelector("video"));
+
+			let watchedSeconds = 0;
+			let loops = 0;
+			let previousMediaTime;
+			document.addEventListener("visibilitychange", () => {
+				previousMediaTime = undefined;
+			});
+			const wrapBackSeconds = 0.5;
+			video.requestVideoFrameCallback(function shown(_now, { mediaTime }) {
+				if (previousMediaTime !== undefined && !document.hidden) {
+					if (mediaTime < previousMediaTime - wrapBackSeconds) {
+						loops++;
+						watchedSeconds += video.duration - previousMediaTime + mediaTime;
+					} else if (mediaTime > previousMediaTime) watchedSeconds += mediaTime - previousMediaTime;
+				}
+				previousMediaTime = document.hidden ? undefined : mediaTime;
+				video.requestVideoFrameCallback(shown);
+			});
+			const midPass = () =>
+				video.currentTime > 0.3 * video.duration && video.currentTime < 0.6 * video.duration;
+			const playTo = async (loopCount) => {
+				await until(`${loopCount} Loops`, 30_000, () => loops >= loopCount);
+				await until("middle of a pass", 10_000, midPass);
+			};
+
+			await playTo(loopsBeforeHiding);
+			await setHidden(true);
+			await sleep(hiddenMs);
+			const pausedWhileHidden = video.paused;
+			await setHidden(false);
+			await playTo(loopsBeforeClosing);
+			const played = { watchedSeconds, loops };
+			frame.contentDocument.querySelector('button[aria-label="Close"]').click();
+			await sleep(1500);
+
+			const statsButton = [...frame.contentDocument.querySelectorAll("aside button")].find(
+				(button) => button.textContent.trim() === "Stats",
+			);
+			statsButton.click();
+			const wallTile = await until(`wall tile of ${title} on Stats`, 15_000, () =>
+				tiles().find((button) => /\d+ Plays?\b/.test(button.textContent)),
+			);
+			await post({ results: { ...played, pausedWhileHidden, wallTile: wallTile.textContent } });
+		</script>
+	</body>
+</html>

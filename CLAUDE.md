@@ -34,14 +34,27 @@ Planning lives on the wayfinder map issue
   which has no Node types.
 - `web/checks/`: browser checks on the Mac, outside CI, in the system
   WebKit and headless Chrome, both muted. `node web/checks/codec.mjs`
-  runs the codec check and the Queue's switches, `node web/checks/trimmer.mjs <URL>` the
-  Trimmer check, and `node web/checks/moments.mjs <URL>` the Moments
-  check, through the host run at that URL.
+  runs the codec check and the Queue's switches, `node
+  web/checks/share.mjs` the share page check over the Worker's handler,
+  `node web/checks/trimmer.mjs <URL>` the
+  Trimmer check, `node web/checks/moments.mjs <URL>` the Moments
+  check, `node web/checks/plays.mjs <URL>` the Play check,
+  `node web/checks/retrim.mjs <URL>` the re-trim check, and
+  `node web/checks/background.mjs <URL>` the background check, through
+  the host run at that URL.
+- `worker/`: the share Worker at Cloudflare, plain JavaScript with no
+  build, deployed by hand as its `README.md` says. Its tests run by
+  `node --test worker/worker.test.js`, its lint by `npx biome ci
+  ../worker` from `web/`. `worker/examples/` holds one example of
+  each bucket object, for the Worker's tests and the server's.
 - `umbrel/host-run.sh start|stop`: this branch's server on the Umbrel
   host, against the real Home mounted read-only, at a localhost URL it
   prints. The test set's paths stay on the Umbrel, out of the repo.
   `umbrel/host-run.sh iphone` adds the iPhone check (`umbrel/iphone/`)
-  to a started run: a page on the LAN, until `stop`.
+  to a started run, and the run's app beside it: pages on the LAN,
+  until `stop`. `umbrel/host-run.sh share` gives a started run the
+  bucket credential and runs the share check (`umbrel/share-check.sh`)
+  through the real bucket and Worker.
 - `Dockerfile`: the image. A `v*` tag publishes it to GHCR
   (`.github/workflows/release.yml`), the `guillem-moments` package in
   Guillem's Apps pins its digest, and `./snapshot.sh <tag>` publishes the

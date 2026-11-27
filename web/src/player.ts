@@ -349,6 +349,13 @@ function buffered({ buffered }: HTMLVideoElement, time: number) {
 	return false;
 }
 
+/** Fetches url, or throws what the server says went wrong. */
+export async function send(url: string, init: RequestInit) {
+	const response = await fetch(url, init);
+	if (!response.ok) throw new Error((await response.text()).trim());
+	return response;
+}
+
 /** Fetches the JSON at url, or throws what the server says went wrong. */
 export async function getJSON<T>(
 	url: string,

@@ -25,24 +25,24 @@ func TestLibraryListsMomentsNewestFirst(t *testing.T) {
 		clip(t, filepath.Join(moments, name), "-t", length, "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart+use_metadata_tags",
 			"-metadata", "creation_time="+created, "-metadata", "moments.source_name="+sourceName)
 	}
-	tagged("Clip (2024) · 0:12.mp4", "2026-01-03T10:00:00.000000Z", "Clip (2024)", "3")
-	tagged("Severance S02E07 · 12:34.mp4", "2026-01-01T10:00:00.000000Z", "Severance S02E07", "2")
+	tagged("Clip (2024) · 0:12.mp4", "2026-01-03T10:00:00.123456Z", "Clip (2024)", "3")
+	tagged("Severance S02E07 · 12:34.mp4", "2026-01-01T11:00:00+01:00", "Severance S02E07", "2")
 	tagged(".saving-1.mp4", "2026-01-04T10:00:00.000000Z", "Clip (2024)", "1")
 	tagged("Old.mp4/Older.mp4", "2026-01-05T10:00:00.000000Z", "Clip (2024)", "1")
 	clip(t, filepath.Join(moments, "Dropped in.mp4"), "-t", "1", "-c:v", "libx264", "-c:a", "aac")
 	droppedAt := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
-	if err := os.Chtimes(filepath.Join(moments, "Dropped in.mp4"), droppedAt, droppedAt); err != nil {
-		t.Fatal(err)
+	if failure := os.Chtimes(filepath.Join(moments, "Dropped in.mp4"), droppedAt, droppedAt); failure != nil {
+		t.Fatal(failure)
 	}
-	if err := os.WriteFile(filepath.Join(moments, ".DS_Store"), []byte{0}, 0o644); err != nil {
-		t.Fatal(err)
+	if failure := os.WriteFile(filepath.Join(moments, ".DS_Store"), []byte{0}, 0o644); failure != nil {
+		t.Fatal(failure)
 	}
 	server := serve(t, home)
 
 	want := []moment{
-		{Title: "Clip (2024) · 0:12", Length: 3, SourceName: "Clip (2024)", Created: time.Date(2026, 1, 3, 10, 0, 0, 0, time.UTC)},
+		{Title: "Clip (2024) · 0:12", Length: 3, SourceName: "Clip (2024)", Created: time.Date(2026, 1, 3, 10, 0, 0, 123456000, time.UTC), Identity: "2026-01-03T10:00:00.123456Z"},
 		{Title: "Dropped in", Length: 1, Created: droppedAt},
-		{Title: "Severance S02E07 · 12:34", Length: 2, SourceName: "Severance S02E07", Created: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)},
+		{Title: "Severance S02E07 · 12:34", Length: 2, SourceName: "Severance S02E07", Created: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), Identity: "2026-01-01T10:00:00.000000Z"},
 	}
 	checkLibrary(t, server, want)
 }
@@ -75,14 +75,17 @@ func TestLibrarySaysWhereEachMomentCameFrom(t *testing.T) {
 	waitForSaves(t, saved)
 
 	var library []moment
-	if err := json.Unmarshal([]byte(get(t, serve(t, home).URL+"/api/moments", "application/json")), &library); err != nil {
-		t.Fatal(err)
+	if failure := json.Unmarshal([]byte(get(t, serve(t, home).URL+"/api/moments", "application/json")), &library); failure != nil {
+		t.Fatal(failure)
 	}
 	for _, listed := range library {
 		if listed.Title == "Clip" && (listed.SourcePath != "Videos/Clip.mkv" || listed.Start != 2 || math.Abs(listed.End-85.0/24) > 0.001) {
 			t.Errorf("the Library lists the Moment as from %q, %v s to %v s, want from Videos/Clip.mkv, 2 s to %v s", listed.SourcePath, listed.Start, listed.End, 85.0/24)
 		}
 		if listed.Title == "Clip" {
+			if tagged := formatTags(t, filepath.Join(home, "Moments/Clip.mp4"))["creation_time"]; listed.Identity != tagged || len(tagged) != len("2026-01-01T10:00:00.000000Z") {
+				t.Errorf("the Library gives the Moment the identity %q, want its creation_time %q, to the microsecond", listed.Identity, tagged)
+			}
 			return
 		}
 	}
@@ -118,12 +121,12 @@ func TestAWarmLibraryOf50MomentsListsInUnder100ms(t *testing.T) {
 func checkLibrary(t *testing.T, server *httptest.Server, want []moment) {
 	t.Helper()
 	var got []moment
-	if err := json.Unmarshal([]byte(get(t, server.URL+"/api/moments", "application/json")), &got); err != nil {
-		t.Fatal(err)
+	if decodeError := json.Unmarshal([]byte(get(t, server.URL+"/api/moments", "application/json")), &got); decodeError != nil {
+		t.Fatal(decodeError)
 	}
 	same := len(got) == len(want)
 	for i := 0; same && i < len(got); i++ {
-		same = got[i].Title == want[i].Title && got[i].SourceName == want[i].SourceName &&
+		same = got[i].Title == want[i].Title && got[i].SourceName == want[i].SourceName && got[i].Identity == want[i].Identity &&
 			got[i].Created.Equal(want[i].Created) && math.Abs(got[i].Length-want[i].Length) < 0.1
 	}
 	if !same {
@@ -325,7 +328,7 @@ func TestDeletingAMomentRemovesItsFileAndItsCachedPoster(t *testing.T) {
 	kept := posterOf(t, server, "Kept")
 	posters := filepath.Join(home, "../data/cache/posters")
 
-	if status := askDelete(t, server, "Gone"); status != http.StatusNoContent {
+	if status, _ := askDelete(t, server, "Gone"); status != http.StatusNoContent {
 		t.Fatalf("deleting a Moment answers %d, want 204", status)
 	}
 	if got := names(t, moments); !slices.Equal(got, []string{"Kept.mp4"}) {
@@ -335,7 +338,7 @@ func TestDeletingAMomentRemovesItsFileAndItsCachedPoster(t *testing.T) {
 	if readError != nil || len(cached) != 1 || !bytes.Equal(readFile(t, filepath.Join(posters, cached[0].Name())), kept) {
 		t.Errorf("the poster cache holds %d posters, want only the kept Moment's (%v)", len(cached), readError)
 	}
-	if status := askDelete(t, server, "Gone"); status != http.StatusNotFound {
+	if status, _ := askDelete(t, server, "Gone"); status != http.StatusNotFound {
 		t.Errorf("deleting it again answers %d, want 404", status)
 	}
 }
@@ -360,7 +363,7 @@ func rename(t *testing.T, server *httptest.Server, from, to string) (status int,
 	return response.StatusCode, renamed.Title
 }
 
-func askDelete(t *testing.T, server *httptest.Server, title string) int {
+func askDelete(t *testing.T, server *httptest.Server, title string) (status int, answer string) {
 	t.Helper()
 	request, requestError := http.NewRequest(http.MethodDelete, server.URL+"/api/moments/"+url.PathEscape(title), nil)
 	if requestError != nil {
@@ -370,8 +373,12 @@ func askDelete(t *testing.T, server *httptest.Server, title string) int {
 	if responseError != nil {
 		t.Fatal(responseError)
 	}
-	response.Body.Close()
-	return response.StatusCode
+	defer response.Body.Close()
+	body, readError := io.ReadAll(response.Body)
+	if readError != nil {
+		t.Fatal(readError)
+	}
+	return response.StatusCode, string(body)
 }
 
 func posterOf(t *testing.T, srv *httptest.Server, title string) []byte {

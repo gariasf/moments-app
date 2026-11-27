@@ -224,7 +224,7 @@ func TestOpensNoSourceOutsideHome(t *testing.T) {
 	for _, path := range []string{
 		"../outside/Tears.of.Steel.2012.Remux.mkv", filepath.Join(outside, "Tears.of.Steel.2012.Remux.mkv"), // through .. and as an absolute path
 		"Downloads/Movies/Escape/Tears.of.Steel.2012.Remux.mkv", "Downloads/Outside/Tears.of.Steel.2012.Remux.mkv", // through a link
-		"Moments/Tears of Steel (2012).mp4", "Downloads/metube/.metube/tmp/Big Buck Bunny [aqz-KE-bpKQ].webm", // hidden
+		"Moments/.saving-1.mp4", "Downloads/metube/.metube/tmp/Big Buck Bunny [aqz-KE-bpKQ].webm", // hidden
 		"Downloads/Movies", // a folder
 	} {
 		for _, endpoint := range []string{"/api/source", "/api/source/stream"} {

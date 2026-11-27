@@ -1,13 +1,20 @@
 import { cn } from "cn";
-import { Clapperboard, Plus } from "lucide-react";
+import { Clapperboard, Link2, Plus, Scissors } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { readAddress, type Screen } from "./address";
 import { MomentMenu } from "./MomentMenu";
 import { getJSON } from "./player";
-import { Shell, Toolbar, useShell } from "./Shell";
+import { Retrim } from "./Retrim";
+import { goTo, Shell, Toolbar, useShell } from "./Shell";
 import type { Place } from "./SourceBrowser";
-import { anyOnItsWay, type Save } from "./saves";
+import { Stats } from "./Stats";
+import { anyOnItsWay, retrimBadge, retrimStatus, type Save } from "./saves";
+import {
+	onItsWay as linkIsOnItsWay,
+	type ShareLink,
+	tileShare,
+} from "./shareLinks";
 import { formatLength, Trimmer } from "./Trimmer";
 import { useTabTitle } from "./title";
 
@@ -15,16 +22,39 @@ export function App() {
 	const [screen, setScreen] = useState<Screen>(
 		() => readAddress(location.search).screen,
 	);
+	const [retrimTitle, setRetrimTitle] = useState(
+		() => readAddress(location.search).title,
+	);
 	const [place, setPlace] = useState<Place>({ path: "" });
+	const openRetrim = (title: string, entry: "push" | "replace" = "push") => {
+		goTo({ screen: "retrim", title }, entry);
+		setScreen("retrim");
+		setRetrimTitle(title);
+	};
+	const closeRetrim = () => {
+		if (history.state?.pushed) return history.back();
+		goTo({ screen: "library" }, "replace");
+		setScreen("library");
+	};
 	return (
 		<Shell
 			screen={screen}
+			onRetrim={(title) => openRetrim(title, "replace")}
 			onScreenChange={(nextScreen, path) => {
 				setScreen(nextScreen);
+				setRetrimTitle(readAddress(location.search).title);
 				if (path !== undefined) setPlace({ path });
 			}}
 		>
-			{screen === "library" ? <Library /> : <Trimmer place={place} />}
+			{screen === "retrim" && retrimTitle ? (
+				<Retrim key={retrimTitle} title={retrimTitle} onClose={closeRetrim} />
+			) : screen === "library" ? (
+				<Library onRetrim={openRetrim} />
+			) : screen === "stats" ? (
+				<Stats />
+			) : (
+				<Trimmer place={place} />
+			)}
 		</Shell>
 	);
 }
@@ -34,11 +64,21 @@ type Moment = {
 	length: number;
 	sourceName?: string;
 	created: string;
+	start: number;
+	identity?: string;
+	links?: ShareLink[];
 };
 
-function Library() {
-	const { setLibrary, queue, setQueue, toggleQueued, play, missingTitle } =
-		useShell();
+function Library({ onRetrim }: { onRetrim: (title: string) => void }) {
+	const {
+		setLibrary,
+		queue,
+		setQueue,
+		toggleQueued,
+		play,
+		missingTitle,
+		playerOpen,
+	} = useShell();
 	useTabTitle("Library");
 	const [moments, setMoments] = useState<Moment[]>();
 	const [error, setError] = useState("");
@@ -112,6 +152,21 @@ function Library() {
 		if (await sendToSave(save, "Dismiss", "DELETE"))
 			setSaves((all) => all.filter((other) => other.id !== save.id));
 	};
+	const momentListed = (save: Save) =>
+		moments?.some((moment) => moment.title === save.title);
+	const retryOrDismissLinks = (
+		title: string,
+		links: ShareLink[],
+		action: "retry" | "dismiss",
+	) =>
+		Promise.allSettled(
+			links.map((link) => {
+				const linkUrl = `/api/moments/${encodeURIComponent(title)}/links/${link.token}`;
+				return action === "retry"
+					? fetch(`${linkUrl}/retry`, { method: "POST" })
+					: fetch(linkUrl, { method: "DELETE" });
+			}),
+		).then(() => list());
 
 	useEffect(() => {
 		const abort = new AbortController();
@@ -140,6 +195,23 @@ function Library() {
 			abort.abort();
 		};
 	}, [onItsWay, refresh]);
+	const anyLinkOnItsWay = !!moments?.some((moment) =>
+		moment.links?.some(linkIsOnItsWay),
+	);
+	useEffect(() => {
+		if (!anyLinkOnItsWay) return;
+		const abort = new AbortController();
+		const pollTimer = setInterval(() => list(abort.signal), 1000);
+		return () => {
+			clearInterval(pollTimer);
+			abort.abort();
+		};
+	}, [anyLinkOnItsWay, list]);
+	const playerWasOpen = useRef(false);
+	useEffect(() => {
+		if (playerWasOpen.current && !playerOpen) list();
+		playerWasOpen.current = playerOpen;
+	}, [playerOpen, list]);
 
 	return (
 		<>
@@ -164,16 +236,26 @@ function Library() {
 				<EmptyLibrary />
 			) : (
 				<ul className="grid grid-cols-[repeat(auto-fill,minmax(13rem,1fr))] gap-x-4 gap-y-5 p-4 pb-6 md:p-5">
-					{saves.toReversed().map((save) => (
-						<SaveTile
-							key={`save ${save.id}`}
-							save={save}
-							onRetry={() => retry(save)}
-							onDismiss={() => dismiss(save)}
-						/>
-					))}
+					{saves
+						.filter(
+							(save) => !save.replaces || (moments && !momentListed(save)),
+						)
+						.toReversed()
+						.map((save) => (
+							<SaveTile
+								key={`save ${save.id}`}
+								save={save}
+								onRetry={() => retry(save)}
+								onDismiss={() => dismiss(save)}
+							/>
+						))}
 					{moments?.map((moment) => {
 						const place = queue.indexOf(moment.title) + 1;
+						const retrim = saves.find(
+							(save) => save.replaces && save.title === moment.title,
+						);
+						const share = tileShare(moment.links ?? []);
+						const failedLinks = share.line?.failed;
 						return (
 							<li
 								key={moment.title}
@@ -189,7 +271,7 @@ function Library() {
 									)}
 								>
 									<img
-										src={`/api/moments/${encodeURIComponent(moment.title)}/poster`}
+										src={`/api/moments/${encodeURIComponent(moment.title)}/poster?start=${moment.start}`}
 										alt=""
 										loading="lazy"
 										onError={(event) => {
@@ -200,6 +282,27 @@ function Library() {
 									<span className="absolute right-1.5 bottom-1.5 rounded bg-black/70 px-1.5 py-0.5 font-medium text-white text-xs tabular-nums">
 										{formatLength(moment.length)}
 									</span>
+									{retrim && (
+										<>
+											<span
+												className={cn(
+													"absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded px-1.5 py-0.5 font-medium text-white text-xs tabular-nums",
+													retrim.state === "failed"
+														? "bg-destructive"
+														: "bg-black/70",
+												)}
+											>
+												<Scissors className="size-3" />
+												{retrimBadge(retrim)}
+											</span>
+											{retrim.state === "saving" && (
+												<span
+													className="absolute bottom-0 left-0 h-0.5 bg-primary transition-[width] duration-200"
+													style={{ width: `${retrim.percent ?? 0}%` }}
+												/>
+											)}
+										</>
+									)}
 								</button>
 								<button
 									type="button"
@@ -222,21 +325,90 @@ function Library() {
 									<div className="min-w-0 flex-1">
 										<p
 											title={moment.title}
-											className="truncate font-semibold text-sm"
+											className="flex items-center gap-1.5 font-semibold text-sm"
 										>
-											{moment.title}
+											<span className="truncate">{moment.title}</span>
+											{share.mark && (
+												<Link2
+													role="img"
+													aria-label={
+														share.mark === "failed"
+															? "A share link failed"
+															: share.mark === "onItsWay"
+																? "A share link is on its way"
+																: "Shared"
+													}
+													className={cn(
+														"size-3.5 shrink-0",
+														share.mark === "failed"
+															? "text-destructive"
+															: "text-primary",
+														share.mark === "onItsWay" && "animate-pulse",
+													)}
+												/>
+											)}
 										</p>
-										{moment.sourceName && (
-											<p className="truncate text-muted-foreground text-xs">
-												{moment.sourceName}
+										{retrim?.state === "failed" ? (
+											<TileActions
+												onRetry={() => retry(retrim)}
+												onDismiss={() => dismiss(retrim)}
+												text={retrim.error}
+											/>
+										) : retrim ? (
+											<p
+												aria-live="polite"
+												className="truncate text-muted-foreground text-xs tabular-nums"
+											>
+												{retrimStatus(retrim)}
 											</p>
+										) : failedLinks ? (
+											<TileActions
+												onRetry={() =>
+													retryOrDismissLinks(
+														moment.title,
+														failedLinks,
+														"retry",
+													)
+												}
+												onDismiss={
+													share.line?.dismissable
+														? () =>
+																retryOrDismissLinks(
+																	moment.title,
+																	failedLinks,
+																	"dismiss",
+																)
+														: undefined
+												}
+												text={share.line?.text}
+												failure
+											/>
+										) : share.line ? (
+											<p
+												aria-live="polite"
+												className="truncate text-muted-foreground text-xs tabular-nums"
+											>
+												{share.line.text}
+											</p>
+										) : (
+											moment.sourceName && (
+												<p className="truncate text-muted-foreground text-xs">
+													{moment.sourceName}
+												</p>
+											)
 										)}
 									</div>
 									<MomentMenu
 										title={moment.title}
+										retrimOnItsWay={!!retrim}
+										saved={!!moment.identity}
+										links={moment.links}
 										queued={place > 0}
 										onPlay={() => play([moment.title])}
 										onToggleQueue={() => toggleQueued(moment.title)}
+										onRetrim={
+											moment.identity ? () => onRetrim(moment.title) : undefined
+										}
 										onChanged={(renamedTo) => {
 											if (renamedTo)
 												setQueue((titles) =>
@@ -328,30 +500,11 @@ function SaveTile({
 					{save.title}
 				</p>
 				{failed ? (
-					<p className="flex items-baseline gap-3 text-xs">
-						<Button
-							variant="link"
-							size="xs"
-							onClick={onRetry}
-							className="h-auto px-0 font-semibold"
-						>
-							Retry
-						</Button>
-						<Button
-							variant="ghost"
-							size="xs"
-							onClick={onDismiss}
-							className="h-auto px-0 font-normal text-muted-foreground hover:bg-transparent dark:hover:bg-transparent"
-						>
-							Dismiss
-						</Button>
-						<span
-							title={save.error}
-							className="min-w-0 truncate text-muted-foreground"
-						>
-							{save.error}
-						</span>
-					</p>
+					<TileActions
+						onRetry={onRetry}
+						onDismiss={onDismiss}
+						text={save.error}
+					/>
 				) : (
 					save.sourceName && (
 						<p className="truncate text-muted-foreground text-xs">
@@ -361,6 +514,50 @@ function SaveTile({
 				)}
 			</div>
 		</li>
+	);
+}
+
+function TileActions({
+	onRetry,
+	onDismiss,
+	text,
+	failure = false,
+}: {
+	onRetry: () => void;
+	onDismiss?: () => void;
+	text?: string;
+	failure?: boolean;
+}) {
+	return (
+		<p className="flex items-baseline gap-3 text-xs">
+			<Button
+				variant="link"
+				size="xs"
+				onClick={onRetry}
+				className="h-auto px-0 font-semibold"
+			>
+				Retry
+			</Button>
+			{onDismiss && (
+				<Button
+					variant="ghost"
+					size="xs"
+					onClick={onDismiss}
+					className="h-auto px-0 font-normal text-muted-foreground hover:bg-transparent dark:hover:bg-transparent"
+				>
+					Dismiss
+				</Button>
+			)}
+			<span
+				title={text}
+				className={cn(
+					"min-w-0 truncate",
+					failure ? "text-destructive" : "text-muted-foreground",
+				)}
+			>
+				{text}
+			</span>
+		</p>
 	);
 }
 

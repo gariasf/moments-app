@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -33,15 +34,20 @@ type moment struct {
 	SourcePath string    `json:"sourcePath,omitempty"`
 	Start      float64   `json:"start"`
 	End        float64   `json:"end"`
+	Identity   string    `json:"identity,omitempty"`
+	AudioTrack *int      `json:"audioTrack,omitempty"`
+	inode      uint64
+	stamp      madeFrom
+	unread     bool
 }
 
-func listLibrary(ctx context.Context, home *os.Root, data string) ([]moment, error) {
-	entries, err := fs.ReadDir(home.FS(), "Moments")
-	if errors.Is(err, fs.ErrNotExist) {
+func listLibrary(requestContext context.Context, home *os.Root, data string) ([]moment, error) {
+	entries, readError := fs.ReadDir(home.FS(), "Moments")
+	if errors.Is(readError, fs.ErrNotExist) {
 		return []moment{}, nil
 	}
-	if err != nil {
-		return nil, err
+	if readError != nil {
+		return nil, readError
 	}
 	library := []moment{}
 	for _, entry := range entries {
@@ -50,21 +56,30 @@ func listLibrary(ctx context.Context, home *os.Root, data string) ([]moment, err
 		if !isMoment(entry) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
+		info, infoError := entry.Info()
+		if infoError != nil {
 			continue
 		}
 		// Keyed on momentTags too, or Moments cached before a tag was added never show it.
 		cacheName := fmt.Sprintf("library/%x.json", sha256.Sum256(fmt.Appendf(nil, "%q %d %d %s", name, info.Size(), info.ModTime().UnixNano(), momentTags)))
 		var listed moment
-		probedJSON, err := cached(data, cacheName, func() ([]byte, error) { return probeMoment(ctx, home, name) })
-		if err == nil {
-			err = json.Unmarshal(probedJSON, &listed)
+		probedJSON, probeError := cached(data, cacheName, func() ([]byte, error) { return probeMoment(requestContext, home, name) })
+		if probeError == nil {
+			probeError = json.Unmarshal(probedJSON, &listed)
 		}
-		if err != nil {
-			slog.Error("can't read a Moment", "name", name, "err", err)
+		if probeError != nil {
+			slog.Error("can't read a Moment", "name", name, "err", probeError)
 		}
+		listed.unread = probeError != nil
+		listed.stamp = stampOf(info)
 		listed.Title = strings.TrimSuffix(name, extension)
+		if stat, isStat := info.Sys().(*syscall.Stat_t); isStat {
+			listed.inode = stat.Ino
+		}
+		// A Source's name or path stands for the moments.* tags only a Save writes.
+		if !listed.Created.IsZero() && (listed.SourceName != "" || listed.SourcePath != "") {
+			listed.Identity = listed.Created.UTC().Format(identityLayout)
+		}
 		if listed.Created.IsZero() {
 			listed.Created = info.ModTime().UTC()
 		}
@@ -147,20 +162,22 @@ func posterName(info fs.FileInfo) string {
 	return fmt.Sprintf("posters/%x.jpg", sha256.Sum256(fmt.Appendf(nil, "%d %d", info.Size(), info.ModTime().UnixNano())))
 }
 
-const momentTags = "creation_time,moments.source_name,moments.source_path,moments.start,moments.end"
+const identityLayout = "2006-01-02T15:04:05.000000Z"
 
-func probeMoment(ctx context.Context, home *os.Root, name string) ([]byte, error) {
-	file, err := home.Open(filepath.Join("Moments", name))
-	if err != nil {
-		return nil, err
+const momentTags = "creation_time,moments.source_name,moments.source_path,moments.start,moments.end,moments.audio_track"
+
+func probeMoment(probeContext context.Context, home *os.Root, name string) ([]byte, error) {
+	file, failure := home.Open(filepath.Join("Moments", name))
+	if failure != nil {
+		return nil, failure
 	}
 	defer file.Close()
 	var output bytes.Buffer
-	command := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-of", "json",
+	command := exec.CommandContext(probeContext, "ffprobe", "-v", "error", "-of", "json",
 		"-show_entries", "format=duration:format_tags="+momentTags, input)
 	command.ExtraFiles, command.Stdout = []*os.File{file}, &output
-	if err := runFFmpeg(command); err != nil {
-		return nil, err
+	if failure := runFFmpeg(command); failure != nil {
+		return nil, failure
 	}
 	var probed struct {
 		Format struct {
@@ -168,14 +185,17 @@ func probeMoment(ctx context.Context, home *os.Root, name string) ([]byte, error
 			Tags     map[string]string `json:"tags"`
 		} `json:"format"`
 	}
-	if err := json.Unmarshal(output.Bytes(), &probed); err != nil {
-		return nil, fmt.Errorf("reading ffprobe: %w", err)
+	if failure := json.Unmarshal(output.Bytes(), &probed); failure != nil {
+		return nil, fmt.Errorf("reading ffprobe: %w", failure)
 	}
 	tags := probed.Format.Tags
 	probedMoment := moment{Length: probed.Format.Duration, SourceName: tags["moments.source_name"], SourcePath: tags["moments.source_path"]}
 	probedMoment.Created, _ = time.Parse(time.RFC3339Nano, tags["creation_time"])
 	probedMoment.Start, _ = strconv.ParseFloat(tags["moments.start"], 64)
 	probedMoment.End, _ = strconv.ParseFloat(tags["moments.end"], 64)
+	if track, parseError := strconv.Atoi(tags["moments.audio_track"]); parseError == nil {
+		probedMoment.AudioTrack = &track
+	}
 	return json.Marshal(probedMoment)
 }
 

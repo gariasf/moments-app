@@ -614,6 +614,7 @@ func failChecks(t *testing.T) *atomic.Bool {
 type listedSave struct {
 	ID                              int
 	Title, SourceName, State, Error string
+	Replaces                        string
 	Percent                         int
 }
 

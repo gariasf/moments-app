@@ -9,7 +9,10 @@
 #   umbrel/host-run.sh stop    stop its run, remove its scratch folder and close its tunnel
 #   umbrel/host-run.sh restart [KILL]  end its server with SIGTERM (or SIGKILL) and start it again
 #                              on the same folders and port, as umbrelOS restarts the app
-#   umbrel/host-run.sh iphone  serve the iPhone check (#37) on the LAN from the started run, until stop
+#   umbrel/host-run.sh iphone  serve the iPhone check (#37), and the run's app, on the LAN from the
+#                              started run, until stop
+#   umbrel/host-run.sh share   copy ~/.config/moments/cloudflare.env into the started run's data
+#                              folder as share.env, restart it, and run the share check
 #
 # The test set is about ten real Sources, one per line in $CHECKS/test-set.tsv on the Umbrel: a
 # path in Home, a tab, and the traits it covers. Their paths stay out of the repo (#22). Together
@@ -93,7 +96,7 @@ serve() {
 }
 
 case ${1-} in
-start | stop | iphone | restart)
+start | stop | iphone | restart | share)
 	cd "$(dirname "$0")/.."
 	run=$(git rev-parse --abbrev-ref HEAD) # a run per branch, named after it
 	scratch=$(scratch_of "$run")
@@ -108,6 +111,14 @@ start | stop | iphone | restart)
 		echo "Restarted $run: its server ended with SIG${2:-TERM} and runs again on the same folders."
 		exit
 	fi
+	if [ "$1" = share ]; then
+		[ -r ~/.config/moments/cloudflare.env ] || { echo "No bucket credential at ~/.config/moments/cloudflare.env" >&2; exit 1; }
+		on_umbrel "$UMBREL" "test -s $scratch/port && umask 077 && cat >$scratch/data/share.env" <~/.config/moments/cloudflare.env ||
+			{ echo "No run of $run on the Umbrel: umbrel/host-run.sh start first" >&2; exit 1; }
+		on_umbrel "$UMBREL" sh -s on-umbrel-restart "$run" TERM <umbrel/host-run.sh
+		on_umbrel "$UMBREL" sh -s "$scratch" "$CHECKS/test-set.tsv" <umbrel/share-check.sh
+		exit
+	fi
 	if [ "$1" = iphone ]; then
 		check=$(mktemp)
 		trap 'rm -f "$check"' EXIT
@@ -115,8 +126,11 @@ start | stop | iphone | restart)
 		on_umbrel "$UMBREL" "test -d $scratch && cat >$scratch/iphone-check.new && chmod +x $scratch/iphone-check.new" <"$check" ||
 			{ echo "No run of $run on the Umbrel: umbrel/host-run.sh start first" >&2; exit 1; }
 		echo "Making the test Moments"
-		port=$(on_umbrel "$UMBREL" sh -s on-umbrel-iphone "$run" <umbrel/host-run.sh)
-		echo "iPhone check at http://umbrel.local:$port/ until umbrel/host-run.sh stop"
+		ports=$(on_umbrel "$UMBREL" sh -s on-umbrel-iphone "$run" <umbrel/host-run.sh)
+		read -r iphone_port app_port <<-PORTS
+			$ports
+		PORTS
+		echo "iPhone check at http://umbrel.local:$iphone_port/ and the run's app at http://umbrel.local:$app_port/ until umbrel/host-run.sh stop"
 		echo "Its results, until stop: ssh -i ~/.ssh/umbrel_moments $UMBREL cat $scratch/iphone/results.txt"
 		exit
 	fi
@@ -199,7 +213,7 @@ on-umbrel-stop)
 	rm -rf "$scratch"
 	;;
 
-# stdout is the port.
+# stdout is the iPhone check's port and the app's.
 on-umbrel-iphone)
 	scratch=$(scratch_of "$2")
 	end_program "$scratch/iphone-check"
@@ -210,11 +224,11 @@ on-umbrel-iphone)
 		kill -0 $! 2>/dev/null || { echo "The iPhone check didn't start:" >&2; tail -n 20 "$scratch/iphone-check.log" >&2; exit 1; }
 		sleep 0.5
 	done
-	cat "$scratch/iphone/port"
+	echo "$(cat "$scratch/iphone/port") $(cat "$scratch/iphone/app-port")"
 	;;
 
 *)
-	echo "usage: umbrel/host-run.sh start|stop|restart [KILL]|iphone" >&2
+	echo "usage: umbrel/host-run.sh start|stop|restart [KILL]|iphone|share" >&2
 	exit 2
 	;;
 esac

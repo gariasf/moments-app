@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Background check</title>
+		<link rel="icon" href="data:," />
+		<style>
+			body {
+				margin: 0;
+			}
+			iframe {
+				border: 0;
+				width: 100vw;
+				height: 100vh;
+			}
+		</style>
+		<script>
+			function post(body) {
+				const engine = new URLSearchParams(location.search).get("engine");
+				return fetch(`/results?engine=${engine}`, { method: "POST", body: JSON.stringify(body) });
+			}
+			addEventListener("error", (event) => post({ error: `the page threw ${event.message}` }));
+			addEventListener("unhandledrejection", (event) => post({ error: `the page threw ${event.reason}` }));
+		</script>
+	</head>
+	<body>
+		<iframe id="app" title="Moments" allow="autoplay; picture-in-picture"></iframe>
+		<script type="module">
+			const params = new URLSearchParams(location.search);
+			const engine = params.get("engine");
+			const [title, nextTitle] = params.getAll(engine);
+			const hiddenMs = Number(params.get("hiddenMs"));
+			const frame = document.getElementById("app");
+			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+			async function until(what, timeoutMs, check) {
+				for (const deadline = Date.now() + timeoutMs; ; await sleep(100)) {
+					const value = check();
+					if (value) return value;
+					if (Date.now() > deadline) throw new Error(`no ${what} in ${timeoutMs} ms`);
+				}
+			}
+
+			async function setHidden(hidden) {
+				if (window.webkit) await window.webkit.messageHandlers.setHidden.postMessage(hidden);
+				else window.setHidden(String(hidden));
+				await until(hidden ? "hidden page" : "visible page", 5000, () => document.hidden === hidden);
+			}
+
+			const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+			frame.src = "/";
+			await loaded;
+			const app = frame.contentWindow;
+			const appDocument = frame.contentDocument;
+			// Chrome plays unmuted without a tap only at volume 0; WebKit would suspend that once hidden, so its runner mutes the page instead.
+			if (!window.webkit) {
+				const play = app.HTMLMediaElement.prototype.play;
+				app.HTMLMediaElement.prototype.play = function () {
+					this.volume = 0;
+					return play.call(this);
+				};
+			}
+			const find = (what, selector) => until(what, 15_000, () => appDocument.querySelector(selector));
+			const playingTitle = () => app.navigator.mediaSession?.metadata?.title;
+
+			async function hideWhile(milliseconds) {
+				const playerVideo = appDocument.querySelector("video");
+				// As iOS does to an audible <video> on lock, which may come before the page hears it is hidden.
+				if (!playerVideo.muted) playerVideo.pause();
+				await setHidden(true);
+				let loops = 0;
+				let silent = false;
+				const titles = [playingTitle()];
+				let previousSeconds;
+				for (const end = Date.now() + milliseconds; Date.now() < end; await sleep(200)) {
+					const sounding = [...appDocument.querySelectorAll("video, audio")].find(
+						(element) => !element.paused && !element.muted,
+					);
+					silent ||= !sounding;
+					if (sounding) {
+						if (sounding.currentTime < previousSeconds) loops++;
+						previousSeconds = sounding.currentTime;
+					}
+					if (playingTitle() !== titles.at(-1)) titles.push(playingTitle());
+				}
+				const sound = appDocument.querySelector("audio");
+				const leftAtSeconds = sound && !sound.paused ? sound.currentTime : playerVideo.currentTime;
+				await setHidden(false);
+				await sleep(500);
+				const shown = appDocument.querySelector("video");
+				return {
+					loops,
+					silent,
+					titles,
+					returned: {
+						samePlayer: shown === playerVideo,
+						paused: shown.paused,
+						muted: shown.muted,
+						soundPlaying: !!sound && !sound.paused,
+						aheadSeconds: (shown.currentTime - leftAtSeconds + shown.duration) % shown.duration,
+					},
+				};
+			}
+
+			const libraryUrl = app.location.href;
+			(await find(`tile of ${title} in the Library`, `button[aria-label="Play ${title}"]`)).click();
+			const video = await find("player", "video");
+			await until("playing", 10_000, () => video.currentTime > 0.5);
+
+			const pictureInPictureOffered = video.webkitSupportsPresentationMode
+				? video.webkitSupportsPresentationMode("picture-in-picture")
+				: appDocument.pictureInPictureEnabled === true;
+			const pictureInPictureButton = !!appDocument.querySelector('button[aria-label="Picture in Picture"]');
+			const metadata = app.navigator.mediaSession?.metadata;
+			const muted = video.muted;
+			const single = await hideWhile(hiddenMs);
+
+			(await find("Close", 'button[aria-label="Close"]')).click();
+			await until("the Library again", 5000, () => app.location.href === libraryUrl);
+			for (const queued of [title, nextTitle])
+				(await find(`+ on ${queued}`, `button[aria-label="Add ${queued} to the Queue"]`)).click();
+			const playQueue = await until("Play Queue", 15_000, () =>
+				[...appDocument.querySelectorAll("button")].find((button) => button.textContent.trim() === "Play Queue"),
+			);
+			playQueue.click();
+			const queueVideo = await find("Queue player", "video");
+			await until("Queue playing", 10_000, () => queueVideo.currentTime > 0.5);
+			const queue = await hideWhile(queueVideo.duration * 1000 + 1500);
+
+			await post({
+				results: {
+					muted,
+					single,
+					queue,
+					pictureInPictureOffered,
+					pictureInPictureButton,
+					sessionTitle: metadata?.title,
+					sessionArtwork: metadata?.artwork[0]?.src,
+				},
+			});
+		</script>
+	</body>
+</html>

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Re-trim check</title>
+		<link rel="icon" href="data:," />
+		<style>
+			iframe {
+				width: 1000px;
+				height: 900px;
+				border: 0;
+			}
+			video {
+				width: 160px;
+			}
+		</style>
+		<script>
+			function post(body) {
+				const engine = new URLSearchParams(location.search).get("engine");
+				return fetch(`/results?engine=${engine}`, { method: "POST", body: JSON.stringify(body) });
+			}
+			addEventListener("error", (event) => post({ error: `the page threw ${event.message}` }));
+			addEventListener("unhandledrejection", (event) => post({ error: `the page threw ${event.reason}` }));
+		</script>
+	</head>
+	<body>
+		<p id="status"></p>
+		<div id="stage"></div>
+		<iframe id="app" title="Moments"></iframe>
+		<script type="module">
+			const params = new URLSearchParams(location.search);
+			const title = `${params.get("prefix")}-${params.get("engine")}`;
+			const momentFile = `/api/moments/${encodeURIComponent(title)}/file`;
+			const status = document.getElementById("status");
+			const stage = document.getElementById("stage");
+			const app = document.getElementById("app");
+			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+			const canvas = document.createElement("canvas");
+			canvas.width = 64;
+			canvas.height = 36;
+			const context = canvas.getContext("2d", { willReadFrequently: true });
+
+			async function until(found, what, timeoutMs = 20_000) {
+				const end = performance.now() + timeoutMs;
+				for (;;) {
+					const value = await found();
+					if (value) return value;
+					if (performance.now() > end) throw new Error(`no ${what} in ${timeoutMs} ms`);
+					await sleep(50);
+				}
+			}
+
+			async function getJSON(path) {
+				const response = await fetch(path, { cache: "no-store" });
+				if (!response.ok) throw new Error(`${path}: ${response.status} ${(await response.text()).trim()}`);
+				return response.json();
+			}
+
+			function image(video) {
+				context.drawImage(video, 0, 0, canvas.width, canvas.height);
+				return context.getImageData(0, 0, canvas.width, canvas.height).data;
+			}
+
+			function difference(first, second) {
+				let total = 0;
+				for (let i = 0; i < first.length; i += 4) {
+					for (let channel = 0; channel < 3; channel++) total += Math.abs(first[i + channel] - second[i + channel]);
+				}
+				return Number((total / ((first.length / 4) * 3)).toFixed(2));
+			}
+
+			function mutedVideo(source) {
+				const video = document.createElement("video");
+				video.muted = true;
+				video.playsInline = true;
+				video.preload = "auto";
+				video.src = source;
+				stage.replaceChildren(video);
+				return video;
+			}
+
+			function nextFrame(video) {
+				return new Promise((resolve) => video.requestVideoFrameCallback((_now, metadata) => resolve(metadata)));
+			}
+
+			async function frameAt(source, atSeconds) {
+				const video = mutedVideo(source);
+				await until(() => video.readyState >= 2, `frame of ${source}`);
+				const presented = nextFrame(video);
+				video.currentTime = atSeconds + 0.001;
+				await Promise.race([presented, sleep(2000)]);
+				await until(() => !video.seeking, `seek to ${atSeconds} s in ${source}`);
+				return image(video);
+			}
+
+			async function firstFramePlayed(source) {
+				const video = mutedVideo(source);
+				const first = nextFrame(video);
+				await video.play();
+				const { mediaTime } = await first;
+				const shown = image(video);
+				await until(() => video.currentTime > 1, "a second of playing");
+				video.pause();
+				return { firstFrameSeconds: mediaTime, playedLengthSeconds: video.duration, shown };
+			}
+
+			function press(key, shiftKey = false) {
+				const appWindow = app.contentWindow;
+				appWindow.document.body.dispatchEvent(
+					new appWindow.KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }),
+				);
+			}
+
+			const buttonNamed = (within, pattern) =>
+				[...within.querySelectorAll("button")].find((button) => pattern.test(button.textContent));
+
+			status.textContent = `Re-trimming ${title}`;
+			const opening = await getJSON(`/api/moments/${encodeURIComponent(title)}/retrim`);
+			const oldLengthSeconds = (await getJSON("/api/moments")).find((moment) => moment.title === title)?.length;
+			app.src = `/?screen=retrim&title=${encodeURIComponent(title)}`;
+			const pressedStill = () => app.contentDocument?.querySelector("section[aria-label=Start] button[aria-pressed=true]");
+			await until(pressedStill, "still picked on opening");
+			const appDocument = app.contentDocument;
+			const player = appDocument.querySelector("video");
+			player.muted = true;
+			await until(() => player.duration > 0, "duration of the player");
+
+			let asked;
+			let answered;
+			let reference;
+			const appFetch = app.contentWindow.fetch;
+			app.contentWindow.fetch = async (url, init) => {
+				if (init?.method === "POST" && String(url).endsWith("/retrim")) {
+					asked = JSON.parse(init.body);
+					const offsetSeconds = asked.start - opening.start;
+					reference = { picked: await frameAt(`${momentFile}?before`, offsetSeconds), oldFirst: await frameAt(`${momentFile}?before`, 0) };
+					const response = await appFetch(url, init);
+					answered = response.status;
+					return response;
+				}
+				return appFetch(url, init);
+			};
+
+			const openedStill = pressedStill().textContent;
+			pressedStill().nextElementSibling.click();
+			await until(() => pressedStill()?.textContent !== openedStill, "still picked after a click");
+
+			const endSection = () => appDocument.querySelector("section[aria-label=End]");
+			const openedEnd = endSection().querySelector("p").textContent;
+			press("Tab");
+			await until(() => endSection().className.includes("ring-primary"), "end selected by Tab");
+			press("ArrowLeft", true);
+			await until(() => endSection().querySelector("p").textContent !== openedEnd, "end nudged by Shift+Left");
+
+			const retrimButton = await until(() => {
+				const button = buttonNamed(appDocument, /^Re-trim to/);
+				return button && !button.disabled && button;
+			}, "Re-trim button enabled");
+			retrimButton.click();
+			let confirmation;
+			if (opening.path.startsWith("Moments/")) {
+				const trimForGood = await until(() => buttonNamed(appDocument, /^Trim for good$/), "confirmation");
+				confirmation = appDocument.querySelector("[role=alert]")?.textContent;
+				await sleep(300);
+				if (asked) throw new Error("the re-trim went before its confirmation");
+				trimForGood.click();
+			}
+			await until(() => answered, "answer to the re-trim", 60_000);
+			if (answered !== 202) throw new Error(`the re-trim was answered ${answered}`);
+
+			status.textContent = `Waiting for ${title}'s re-trim`;
+			await until(
+				async () => {
+					const ours = (await getJSON("/api/saves")).find((save) => save.title === title);
+					if (ours?.state === "failed") throw new Error(`the re-trim failed: ${ours.error}`);
+					return !ours;
+				},
+				"end to the re-trim",
+				60_000,
+			);
+			const lengthSeconds = (await getJSON("/api/moments")).find((moment) => moment.title === title)?.length;
+			const { firstFrameSeconds, playedLengthSeconds, shown } = await firstFramePlayed(momentFile);
+			status.textContent = "Done";
+			await post({
+				results: [
+					{
+						title,
+						opening,
+						oldLengthSeconds,
+						asked,
+						confirmation,
+						lengthSeconds,
+						playedLengthSeconds,
+						firstFrameSeconds,
+						toPicked: difference(shown, reference.picked),
+						toOldFirst: difference(shown, reference.oldFirst),
+					},
+				],
+			});
+		</script>
+	</body>
+</html>

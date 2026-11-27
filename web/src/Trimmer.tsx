@@ -45,6 +45,7 @@ import {
 	typedSpan,
 } from "./marks";
 import { type AudioTrack, getJSON, type Playback, playSource } from "./player";
+import type { Stretch } from "./retrimLabels";
 import { Toolbar, useLeaveGuard, useShell } from "./Shell";
 import { type Place, SourceBrowser, type Video } from "./SourceBrowser";
 import { anyOnItsWay, type Save, saveStatus } from "./saves";
@@ -872,7 +873,7 @@ function DoneSheet({
 	);
 }
 
-function KeyHint({
+export function KeyHint({
 	children,
 	className,
 }: {
@@ -1112,12 +1113,13 @@ const TIP_WIDTH = 160;
 // SeekBar shows time out of duration, in seconds of the own time of the Source
 // at path, with the marks, and seeks to the spot clicked. Hovering over a spot
 // shows its time and a thumbnail of the keyframe at or before it (media.go).
-function SeekBar({
+export function SeekBar({
 	path,
 	time,
 	duration,
 	marks,
 	made,
+	was,
 	onSeek,
 }: {
 	path: string;
@@ -1125,6 +1127,7 @@ function SeekBar({
 	duration: number;
 	marks: Marks;
 	made: Made[];
+	was?: Stretch;
 	onSeek: (time: number) => void;
 }) {
 	// The spot hovered over, and where its thumbnail goes, along the bar.
@@ -1177,6 +1180,13 @@ function SeekBar({
 					style={{ left: along(start), width: along(end - start) }}
 				/>
 			))}
+			{was && (
+				<div
+					aria-hidden
+					className="absolute inset-y-1 rounded-sm border border-foreground/50 border-dashed"
+					style={{ left: along(was.start), width: along(was.end - was.start) }}
+				/>
+			)}
 			{marks.start !== undefined && marks.end !== undefined && (
 				<div
 					aria-hidden
@@ -1229,7 +1239,7 @@ function SeekBar({
 
 // framesAround asks the server where a Moment of the Source at path can start
 // and end over each of spans (media.go), in one list.
-async function framesAround(
+export async function framesAround(
 	path: string,
 	spans: Span[],
 	signal: AbortSignal,
@@ -1292,13 +1302,13 @@ export function formatLength(seconds: number) {
 		: `${minutes}:${two(rest)}`;
 }
 
-function clock(seconds: number, duration: number, hundredths = false) {
+export function clock(seconds: number, duration: number, hundredths = false) {
 	return new Date(seconds * 1000)
 		.toISOString()
 		.slice(duration < 3600 ? 14 : 11, hundredths ? 22 : 19);
 }
 
-function toggle(video: HTMLVideoElement | null) {
+export function toggle(video: HTMLVideoElement | null) {
 	if (video?.paused) video.play().catch(() => {});
 	else video?.pause();
 }

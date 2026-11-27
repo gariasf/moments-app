@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // A probe is how the Trimmer opens a Source.
@@ -74,6 +73,12 @@ type probedStream struct {
 	BaseFrameRate string `json:"r_frame_rate"`
 
 	ExtradataBytes int `json:"extradata_size"`
+
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	PixelFormat string `json:"pix_fmt"`
+	SampleRate  int    `json:"sample_rate,string"`
+	BitRate     int    `json:"bit_rate,string"`
 }
 
 func (stream probedStream) frameLength() float64 {
@@ -193,24 +198,24 @@ type readKey struct {
 	size, mtime int64
 }
 
-// readSource asks ffprobe about the Source src, unless it asked already.
-func readSource(ctx context.Context, src *os.File) (source, error) {
-	stat, err := src.Stat()
-	if err != nil {
-		return source{}, err
+// readSource asks ffprobe about the Source opened, unless it asked already.
+func readSource(readContext context.Context, opened *os.File) (source, error) {
+	info, statError := opened.Stat()
+	if statError != nil {
+		return source{}, statError
 	}
-	key := readKey{src.Name(), stat.Size(), stat.ModTime().UnixNano()}
-	if s, ok := sourceReads.Load(key); ok {
-		return s.(source), nil
+	key := readKey{opened.Name(), info.Size(), info.ModTime().UnixNano()}
+	if known, found := sourceReads.Load(key); found {
+		return known.(source), nil
 	}
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-of", "json", "-show_entries",
-		"format=format_name,start_time,duration:stream=index,codec_type,codec_name,codec_long_name,codec_tag_string,extradata_size,profile,channels,bits_per_raw_sample,has_b_frames,color_transfer,start_time,avg_frame_rate,r_frame_rate:stream_disposition=default,attached_pic:stream_tags=language", input)
-	cmd.ExtraFiles, cmd.Stdout = []*os.File{src}, &out
-	if err := runFFmpeg(cmd); err != nil {
-		return source{}, err
+	var output bytes.Buffer
+	command := exec.CommandContext(readContext, "ffprobe", "-v", "error", "-of", "json", "-show_entries",
+		"format=format_name,start_time,duration:stream=index,codec_type,codec_name,codec_long_name,codec_tag_string,extradata_size,profile,width,height,pix_fmt,sample_rate,bit_rate,channels,bits_per_raw_sample,has_b_frames,color_transfer,start_time,avg_frame_rate,r_frame_rate:stream_disposition=default,attached_pic:stream_tags=language", input)
+	command.ExtraFiles, command.Stdout = []*os.File{opened}, &output
+	if runError := runFFmpeg(command); runError != nil {
+		return source{}, runError
 	}
-	var info struct {
+	var probed struct {
 		Format struct {
 			Name     string  `json:"format_name"`
 			Start    float64 `json:"start_time,string"`
@@ -218,31 +223,31 @@ func readSource(ctx context.Context, src *os.File) (source, error) {
 		} `json:"format"`
 		Streams []probedStream `json:"streams"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &info); err != nil {
-		return source{}, fmt.Errorf("reading ffprobe: %w", err)
+	if decodeError := json.Unmarshal(output.Bytes(), &probed); decodeError != nil {
+		return source{}, fmt.Errorf("reading ffprobe: %w", decodeError)
 	}
 	// ffprobe counts a Matroska Source's duration from 0, as its own time runs,
 	// and any other's from its start.
-	s := source{duration: info.Format.Duration}
-	if info.Format.Name != "matroska,webm" {
-		s.duration += info.Format.Start
+	read := source{duration: probed.Format.Duration}
+	if probed.Format.Name != "matroska,webm" {
+		read.duration += probed.Format.Start
 	}
-	for i, st := range info.Streams {
+	for i, stream := range probed.Streams {
 		switch {
-		case s.video == nil && st.Type == "video" && st.Disposition.AttachedPic == 0:
-			s.video = &info.Streams[i]
-		case st.Type == "audio":
-			s.tracks = append(s.tracks, st)
+		case read.video == nil && stream.Type == "video" && stream.Disposition.AttachedPic == 0:
+			read.video = &probed.Streams[i]
+		case stream.Type == "audio":
+			read.tracks = append(read.tracks, stream)
 		}
-		if st.BFrames > 0 && info.Format.Name == "matroska,webm" {
-			s.seekEarly = 3.0 / 23
+		if stream.BFrames > 0 && probed.Format.Name == "matroska,webm" {
+			read.seekEarly = 3.0 / 23
 		}
 	}
-	if len(s.tracks) > 0 {
-		s.audio = &s.tracks[max(0, slices.IndexFunc(s.tracks, func(a probedStream) bool { return a.Disposition.Default == 1 }))]
+	if len(read.tracks) > 0 {
+		read.audio = &read.tracks[max(0, slices.IndexFunc(read.tracks, func(track probedStream) bool { return track.Disposition.Default == 1 }))]
 	}
-	sourceReads.Store(key, s)
-	return s, nil
+	sourceReads.Store(key, read)
+	return read, nil
 }
 
 // cantPlay says why the Trimmer can't play s, or "" when it can: it plays the
@@ -347,8 +352,7 @@ func grabFrame(ctx context.Context, src *os.File, at float64, width int) ([]byte
 		// After scaling, so the CPU tone-maps width pixels across. BT.2020 is
 		// set, which HDR always is, since zscale needs it and some files tag
 		// their transfer alone.
-		filters += ",setparams=color_primaries=bt2020:colorspace=bt2020nc:color_trc=" + s.video.Transfer +
-			",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+		filters += "," + toneMap(s.video.Transfer)
 	}
 	var jpeg bytes.Buffer
 	// -noaccurate_seek starts from the keyframe, and -fps_mode passthrough
@@ -367,6 +371,11 @@ func grabFrame(ctx context.Context, src *os.File, at float64, width int) ([]byte
 		return nil, fmt.Errorf("FFmpeg found no frame at %v s", at)
 	}
 	return jpeg.Bytes(), nil
+}
+
+func toneMap(transfer string) string {
+	return "setparams=color_primaries=bt2020:colorspace=bt2020nc:color_trc=" + transfer +
+		",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
 }
 
 // frames are where a Moment can start and end, in seconds of its Source's own
@@ -486,24 +495,22 @@ func framesAround(ctx context.Context, opened *os.File, at, to float64) (frames,
 // Source's own time (#4, #14). It returns the keyframe's time.
 //
 // Of the Source's tags, only the audio's language comes along, so no title, no
-// encoder and no phone's location (#10). The Moment's own say when it was
-// saved, and where it came from (ADR-0002): the Source, named name, at path in
-// Home, the Moment's start, the end of its last frame, and its audio track,
-// counted from 0.
-func cutMoment(ctx context.Context, opened *os.File, probed source, name, path string, start, end float64, file string, progress func(percent int)) (key, lastFrame float64, failure error) {
+// encoder and no phone's location (#10). Its moments.* tags are origin's, its
+// times the file opened's plus origin.Start.
+func cutMoment(cutContext context.Context, opened *os.File, probed source, origin moment, start, end float64, file string, progress func(percent int)) (keyframe, lastFrame float64, failure error) {
 	if probed.video == nil {
 		return 0, 0, errors.New("it has no video")
 	}
-	first, failure := framesAround(ctx, opened, start, start)
+	first, failure := framesAround(cutContext, opened, start, start)
 	if failure != nil {
 		return 0, 0, failure
 	}
-	last, failure := framesAround(ctx, opened, end, end)
+	last, failure := framesAround(cutContext, opened, end, end)
 	if failure != nil {
 		return 0, 0, failure
 	}
-	key, lastIndex := first.Keyframes[0], len(last.CleanEnds)-1
-	if lastIndex < 0 || last.CleanEnds[lastIndex] < key {
+	keyframe, lastIndex := first.Keyframes[0], len(last.CleanEnds)-1
+	if lastIndex < 0 || last.CleanEnds[lastIndex] < keyframe {
 		return 0, 0, fmt.Errorf("it has no frame from %v s through %v s", start, end)
 	}
 	lastFrame = last.CleanEnds[lastIndex]
@@ -519,29 +526,31 @@ func cutMoment(ctx context.Context, opened *os.File, probed source, name, path s
 	// much later as -ss lands before its time (source.seekEarly), which
 	// -itsoffset takes off again, so that it lands at 0 (#4).
 	early := probed.seekEarly + 0.001
-	from := []string{"-seek_timestamp", "1", "-ss", seconds(key + early), "-itsoffset", seconds(early)}
+	from := []string{"-seek_timestamp", "1", "-ss", seconds(keyframe + early), "-itsoffset", seconds(early)}
 	// The video is read up to the first packet decoded after the end's frame:
 	// an input's -t counts by decode time, which B-frames put before a frame's
 	// own. The output's -t stops the sound at the first audio frame after the
 	// end's frame, by its own time; a -t for both would stop it as much early
 	// (#10).
-	args := slices.Concat([]string{"-nostdin", "-v", "error"}, from)
+	arguments := slices.Concat([]string{"-nostdin", "-v", "error"}, from)
 	if !untouched(*probed.video) {
 		// Decoded from the keyframe itself, which an accurate seek to just past it would drop.
-		args = append([]string{"-vaapi_device", "/dev/dri/renderD128"}, append(args, "-noaccurate_seek")...)
+		arguments = append([]string{"-vaapi_device", "/dev/dri/renderD128"}, append(arguments, "-noaccurate_seek")...)
 	}
 	if !math.IsInf(stop, 1) {
-		args = append(args, "-t", seconds(stop-key))
+		arguments = append(arguments, "-t", seconds(stop-keyframe))
 	}
-	args = append(args, "-i", input)
+	arguments = append(arguments, "-i", input)
 	streams := slices.Concat([]string{"-map", fmt.Sprint("0:", probed.video.Index), "-map_chapters", "-1"}, momentVideo(*probed.video))
 	// creation_time in FFmpeg's own form, to the microsecond.
-	tags := []string{"-map_metadata", "-1", "-metadata", "creation_time=" + time.Now().UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
-		"-metadata", "moments.source_name=" + name, "-metadata", "moments.source_path=" + path, "-metadata", "moments.start=" + seconds(key)}
+	tags := []string{"-map_metadata", "-1", "-metadata", "creation_time=" + origin.Created.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+		"-metadata", "moments.source_name=" + origin.SourceName, "-metadata", "moments.source_path=" + origin.SourcePath, "-metadata", "moments.start=" + seconds(origin.Start+keyframe)}
 	if probed.audio != nil {
-		args = slices.Concat(args, from, []string{"-i", input})
+		arguments = slices.Concat(arguments, from, []string{"-i", input})
 		streams = slices.Concat(streams, []string{"-map", fmt.Sprint("1:", probed.audio.Index)}, audioArgs(*probed.audio))
-		tags = append(tags, "-metadata", "moments.audio_track="+strconv.Itoa(slices.IndexFunc(probed.tracks, func(track probedStream) bool { return track.Index == probed.audio.Index })))
+		if origin.AudioTrack != nil {
+			tags = append(tags, "-metadata", "moments.audio_track="+strconv.Itoa(*origin.AudioTrack))
+		}
 		if probed.audio.Tags.Language != "" {
 			tags = append(tags, "-metadata:s:a:0", "language="+probed.audio.Tags.Language)
 		}
@@ -549,26 +558,26 @@ func cutMoment(ctx context.Context, opened *os.File, probed source, name, path s
 	// ponytail: a Moment through the Source's last frame has no end tag when
 	// ffprobe can't tell the frame rate; the Source's duration if one turns up.
 	if !math.IsInf(frameEnd, 1) {
-		streams = append(streams, "-t", seconds(frameEnd-key))
-		tags = append(tags, "-metadata", "moments.end="+seconds(frameEnd))
+		streams = append(streams, "-t", seconds(frameEnd-keyframe))
+		tags = append(tags, "-metadata", "moments.end="+seconds(origin.Start+frameEnd))
 	}
 	// A camera's timecode would come along as a track of its own. With
 	// use_metadata_tags, the MP4 holds tags under any key, rather than
 	// iTunes' few.
-	command := exec.CommandContext(ctx, "ffmpeg", slices.Concat(args, streams, tags, []string{"-write_tmcd", "0", "-strict", "unofficial", "-movflags", "+faststart+use_metadata_tags",
+	command := exec.CommandContext(cutContext, "ffmpeg", slices.Concat(arguments, streams, tags, []string{"-write_tmcd", "0", "-strict", "unofficial", "-movflags", "+faststart+use_metadata_tags",
 		"-progress", "pipe:1", "-stats_period", "0.1", "-f", "mp4", "-y", "file:" + file})...)
-	length := frameEnd - key
+	length := frameEnd - keyframe
 	if math.IsInf(length, 1) {
-		length = lastFrame - key
+		length = lastFrame - keyframe
 	}
 	command.ExtraFiles, command.Stdout = []*os.File{opened}, &progressLines{length: length, report: progress}
 	if failure := runFFmpeg(command); failure != nil {
 		return 0, 0, failure
 	}
 	if probed.audio != nil && probed.audio.Codec == "flac" {
-		return key, lastFrame, unknownFLACFrameSizes(file)
+		return keyframe, lastFrame, unknownFLACFrameSizes(file)
 	}
-	return key, lastFrame, nil
+	return keyframe, lastFrame, nil
 }
 
 // Apple's FLAC decoder fails on a frame larger than STREAMINFO says, which some releases understate.

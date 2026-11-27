@@ -33,6 +33,37 @@ test("the Trimmer shows in the address, with or without a Moment over it", () =>
 	});
 });
 
+test("Stats show in the address with their year, and a Moment over them", () => {
+	assert.equal(urlOf({ screen: "stats" }), "/?screen=stats");
+	assert.deepEqual(readAddress("?screen=stats"), { screen: "stats" });
+	assert.equal(
+		urlOf({ screen: "stats", year: 2025, moment: "Docking" }),
+		"/?screen=stats&moment=Docking&year=2025",
+	);
+	assert.deepEqual(readAddress("?screen=stats&moment=Docking&year=2025"), {
+		screen: "stats",
+		moment: "Docking",
+		year: 2025,
+	});
+	assert.deepEqual(readAddress("?screen=stats&year=last"), {
+		screen: "stats",
+	});
+	assert.deepEqual(readAddress("?year=2025"), { screen: "library" });
+});
+
+test("the re-trim screen shows in the address with its Moment's title", () => {
+	assert.equal(
+		urlOf({ screen: "retrim", title: "Docking & 50%" }),
+		"/?screen=retrim&title=Docking+%26+50%25",
+	);
+	assert.deepEqual(readAddress("?screen=retrim&title=Docking+%26+50%25"), {
+		screen: "retrim",
+		title: "Docking & 50%",
+	});
+	assert.deepEqual(readAddress("?screen=retrim"), { screen: "library" });
+	assert.deepEqual(readAddress("?title=Docking"), { screen: "library" });
+});
+
 test("an address naming no screen the app has, or an empty title, opens the Library", () => {
 	assert.deepEqual(readAddress("?screen=settings"), { screen: "library" });
 	assert.deepEqual(readAddress("?moment="), { screen: "library" });

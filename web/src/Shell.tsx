@@ -1,5 +1,6 @@
 import { cn } from "cn";
 import {
+	ChartNoAxesColumn,
 	HardDrive,
 	LayoutGrid,
 	type LucideIcon,
@@ -29,6 +30,7 @@ export type LibraryMoment = {
 	title: string;
 	sourceName?: string;
 	sourcePath?: string;
+	identity?: string;
 };
 
 type LeaveGuard = (leave: () => void) => void;
@@ -57,9 +59,11 @@ const ShellContext = createContext({
 	setUploadError: (_error: string) => {},
 	uploadCount: 0,
 	missingTitle: undefined as string | undefined,
+	sharingSetUp: false,
+	playerOpen: false,
 });
 
-function goTo(address: Address, entry: "push" | "replace") {
+export function goTo(address: Address, entry: "push" | "replace") {
 	const url = urlOf(address);
 	if (url === location.pathname + location.search) return;
 	if (entry === "push") history.pushState({ pushed: true }, "", url);
@@ -81,10 +85,12 @@ export function useLeaveGuard(guard?: LeaveGuard) {
 export function Shell({
 	screen,
 	onScreenChange,
+	onRetrim,
 	children,
 }: {
 	screen: Screen;
 	onScreenChange: (screen: Screen, path?: string) => void;
+	onRetrim: (title: string) => void;
 	children: ReactNode;
 }) {
 	const [menuOpen, setMenuOpen] = useState(false);
@@ -112,22 +118,33 @@ export function Shell({
 				: [...titles, title],
 		);
 	const [missingTitle, setMissingTitle] = useState<string>();
+	const [sharingSetUp, setSharingSetUp] = useState(false);
+	useEffect(() => {
+		getJSON<{ setUp: boolean }>("/api/sharing")
+			.then((sharing) => setSharingSetUp(sharing.setUp))
+			.catch(() => {});
+	}, []);
 	const navigationCount = useRef(0);
 	const beginNavigation = () => {
 		navigationCount.current++;
 		setMenuOpen(false);
 		setMissingTitle(undefined);
 	};
+	const here = (moment?: string): Address => ({
+		screen,
+		moment,
+		year: readAddress(location.search).year,
+	});
 	const play = (titles: string[], asQueue = false) => {
 		beginNavigation();
-		goTo({ screen, moment: titles[0] }, "push");
+		goTo(here(titles[0]), "push");
 		for (const video of document.querySelectorAll("video")) video.pause();
 		flushSync(() => setPlaying({ titles, asQueue, key: ++playCount.current }));
 	};
 	const close = () => {
 		setPlaying(undefined);
 		if (history.state?.pushed) history.back();
-		else goTo({ screen }, "replace");
+		else goTo(here(), "replace");
 	};
 	const openFromAddress = async (title: string) => {
 		const asked = navigationCount.current;
@@ -189,7 +206,7 @@ export function Shell({
 				beginNavigation();
 				setPlaying(undefined);
 				const go = () => {
-					goTo({ screen: nextScreen }, "push");
+					goTo(nextScreen === screen ? here() : { screen: nextScreen }, "push");
 					onScreenChange(nextScreen, path);
 				};
 				if (nextScreen === screen || !leaveGuard.current) return go();
@@ -215,6 +232,8 @@ export function Shell({
 				setUploadError,
 				uploadCount,
 				missingTitle,
+				sharingSetUp,
+				playerOpen: !!playing,
 			}}
 		>
 			<div className="flex min-h-svh">
@@ -241,7 +260,12 @@ export function Shell({
 						)}
 						asQueue={playing.asQueue}
 						onClose={close}
-						onMove={(title) => goTo({ screen, moment: title }, "replace")}
+						onMove={(title) => goTo(here(title), "replace")}
+						onRetrim={(title) => {
+							beginNavigation();
+							setPlaying(undefined);
+							onRetrim(title);
+						}}
 						queueToggle={
 							playing.asQueue
 								? undefined
@@ -312,6 +336,12 @@ function Sidebar({
 					label="Trimmer"
 					current={screen === "trimmer"}
 					onClick={() => onScreenChange("trimmer")}
+				/>
+				<SideLink
+					icon={ChartNoAxesColumn}
+					label="Stats"
+					current={screen === "stats"}
+					onClick={() => onScreenChange("stats")}
 				/>
 			</nav>
 			<nav aria-labelledby="sources-heading" className="flex flex-col text-sm">

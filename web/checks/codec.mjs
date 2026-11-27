@@ -1,24 +1,8 @@
 // The codec check (#19): clips that FFmpeg 7.1.5 makes decode in WebKit and in headless Chrome on the
 // Mac as #13's table says, and a Queue of three of them moves on at each `ended`, with each
 // switch's time. usage: node web/checks/codec.mjs
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdtempSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { runPage } from "./harness.mjs";
+import { makeMedia, runPage } from "./harness.mjs";
 
-// CI's image and FFmpeg (.github/workflows/ci.yml), on amd64 like CI and the Umbrel.
-const IMAGE =
-	"debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad";
-const FFMPEG_VERSION = "7:7.1.5-0+deb13u1";
 const VIDEO = "-f lavfi -i testsrc2=size=1280x720:rate=24";
 const AUDIO = "-f lavfi -i sine=frequency=440:sample_rate=48000";
 
@@ -94,11 +78,8 @@ const QUEUE = CLIPS.filter(({ queue }) => queue).map(({ file }) => file);
 const QUEUE_TIMEOUT_MS = 30_000;
 const FIRST_FRAME_TOLERANCE_S = 0.001;
 
-// The Mac has no FFmpeg, so the clips are made in Docker, once per version of this table, and
-// checked against it on every run.
 function makeClips() {
-	const script = [
-		`apt-get update -qq && apt-get install -qq -y --no-install-recommends ffmpeg=${FFMPEG_VERSION} >/dev/null`,
+	const { folder, output } = makeMedia([
 		...CLIPS.map(
 			({ file, make }) =>
 				`ffmpeg -nostdin -v error ${make} -t 2 -f mp4 ${file}`,
@@ -107,62 +88,21 @@ function makeClips() {
 			({ file }) =>
 				`echo "${file},$(ffprobe -v error -show_entries stream=codec_name,profile,codec_tag_string,pix_fmt,channels -of csv=p=0 ${file} | tr '\\n' ' ')"`,
 		),
-	].join("\n");
-	const dir = join(
-		tmpdir(),
-		`moments-codec-${createHash("sha256")
-			.update(IMAGE + script)
-			.digest("hex")
-			.slice(0, 12)}`,
-	);
-	if (!existsSync(dir)) {
-		console.log("Making the clips with FFmpeg 7.1.5 in Docker");
-		const work = mkdtempSync(`${dir}-`);
-		const made = spawnSync(
-			"docker",
-			[
-				"run",
-				"--rm",
-				"--platform",
-				"linux/amd64",
-				"-e",
-				"DEBIAN_FRONTEND=noninteractive",
-				"-v",
-				`${work}:/out`,
-				"-w",
-				"/out",
-				IMAGE,
-				"sh",
-				"-ec",
-				script,
-			],
-			{ encoding: "utf8" },
-		);
-		if (made.status !== 0) {
-			rmSync(work, { recursive: true, force: true });
-			console.log(`FFmpeg in Docker exited with ${made.status ?? made.error}`);
-			console.log(made.stderr?.trimEnd().split("\n").slice(-15).join("\n"));
-			process.exit(1);
-		}
-		writeFileSync(join(work, "probe.csv"), made.stdout);
-		renameSync(work, dir);
-	}
+	]);
 	// Side data, such as AC-3's, adds empty fields at the end of a stream's line.
 	const probed = Object.fromEntries(
-		readFileSync(join(dir, "probe.csv"), "utf8")
-			.split("\n")
-			.map((line) =>
-				line
-					.replace(/,+( |$)/g, "$1")
-					.trimEnd()
-					.split(/,(.*)/, 2),
-			),
+		output.split("\n").map((line) =>
+			line
+				.replace(/,+( |$)/g, "$1")
+				.trimEnd()
+				.split(/,(.*)/, 2),
+		),
 	);
 	const wrong = CLIPS.filter(({ file, probe }) => probed[file] !== probe);
 	for (const { file, probe } of wrong)
 		console.log(`${file}: ffprobe reads "${probed[file]}", want "${probe}"`);
 	if (wrong.length) process.exit(1);
-	return dir;
+	return folder;
 }
 
 const media = makeClips();

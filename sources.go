@@ -69,7 +69,8 @@ func sourceFile(home *os.Root, data, sourcePath string) (*os.File, error) {
 		defer uploads.Close()
 		root, inside = uploads, inUploads
 	}
-	if hidden(inside) {
+	ownFile := root == home && path.Dir(inside) == "Moments" && !strings.HasPrefix(path.Base(inside), ".") && strings.EqualFold(path.Ext(inside), ".mp4")
+	if hidden(inside) && !ownFile {
 		return nil, &fs.PathError{Op: "open", Path: sourcePath, Err: fs.ErrNotExist}
 	}
 	// Checked before opening, since opening a pipe would wait for a writer.

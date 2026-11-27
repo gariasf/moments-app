@@ -10,7 +10,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     # The server's tests run against the image's FFmpeg: Debian's, at the version every flag was verified on.
-    # The Dockerfile's test and last stages and web/checks/codec.mjs use the same Debian and FFmpeg; bump them all together.
+    # The Dockerfile's test and last stages and web/checks/harness.mjs use the same Debian and FFmpeg; bump them all together.
     container: debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
     steps:
       - name: Install FFmpeg
@@ -39,6 +39,11 @@ jobs:
       - name: UI tests
         working-directory: web
         run: npm test
+      - name: Worker Biome
+        working-directory: web
+        run: npx biome ci ../worker
+      - name: Worker tests
+        run: node --test worker/worker.test.js
       - name: Build UI
         working-directory: web
         run: npm run build

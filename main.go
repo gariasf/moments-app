@@ -4,11 +4,13 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -17,9 +19,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 //go:embed all:web/dist
@@ -208,6 +212,16 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	shareBucket, readError := readBucket(data)
+	if readError != nil {
+		slog.Error("sharing isn't set up", "err", readError)
+	}
+	var sharing *shares
+	if shareBucket != nil {
+		if sharing, err = newShares(home, data, shareBucket, saves); err != nil {
+			return nil, err
+		}
+	}
 	mux.HandleFunc("POST /api/saves", func(writer http.ResponseWriter, request *http.Request) {
 		var planned save
 		if failure := json.NewDecoder(request.Body).Decode(&planned); failure != nil {
@@ -237,17 +251,28 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 		writer.WriteHeader(http.StatusAccepted)
 		json.NewEncoder(writer).Encode(saves.add(planned))
 	})
-	mux.HandleFunc("GET /api/saves", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	mux.HandleFunc("GET /api/saves", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
 		type namedSave struct {
 			save
 			SourceName string `json:"sourceName"`
 		}
 		listed := []namedSave{}
+		var library []moment
 		for _, each := range saves.all() {
+			if each.Replaces != "" && library == nil {
+				var listError error
+				if library, listError = listLibrary(request.Context(), home, data); listError != nil {
+					slog.Error("can't name the Moments re-trims replace", "err", listError)
+					library = []moment{}
+				}
+			}
+			if replaced, found := replacedIn(library, each); found {
+				each.Title = replaced.Title
+			}
 			listed = append(listed, namedSave{each, sourceName(home.FS(), each.Path)})
 		}
-		json.NewEncoder(w).Encode(listed)
+		json.NewEncoder(writer).Encode(listed)
 	})
 	refuse := func(w http.ResponseWriter, err error) {
 		status := http.StatusBadRequest
@@ -317,7 +342,7 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 			saved, statError := home.Stat(savePath)
 			return path.Clean(savePath) == sourcePath || statError == nil && os.SameFile(source, saved)
 		}
-		removeError := saves.unlessNeeded(isSource, func() error { return root.Remove(inside) })
+		removeError := saves.unless(func(listed save) bool { return isSource(listed.Path) }, errSourceNeeded, func() error { return root.Remove(inside) })
 		switch {
 		case removeError == nil:
 			writer.WriteHeader(http.StatusNoContent)
@@ -333,8 +358,73 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		type sharedMomentListing struct {
+			moment
+			Links []listedLink `json:"links,omitempty"`
+		}
+		listing := []sharedMomentListing{}
+		for _, listed := range library {
+			var links []listedLink
+			if sharing != nil && listed.Identity != "" {
+				links = slices.DeleteFunc(sharing.links(listed.Identity), func(link listedLink) bool {
+					return link.State == "revoked" || link.State == "expired"
+				})
+			}
+			listing = append(listing, sharedMomentListing{listed, links})
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(library)
+		json.NewEncoder(w).Encode(listing)
+	})
+	mux.HandleFunc("GET /api/moments/{title}/retrim", func(writer http.ResponseWriter, request *http.Request) {
+		listed, path, findError := listedMoment(request.Context(), home, data, byTitle(request.PathValue("title")))
+		if findError != nil {
+			http.Error(writer, findError.Error(), notFoundOrServerError(findError))
+			return
+		}
+		if listed.Identity == "" {
+			http.Error(writer, errNotSaved.Error(), http.StatusConflict)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(opensOn(request.Context(), home, data, listed, path))
+	})
+	mux.HandleFunc("POST /api/moments/{title}/retrim", func(writer http.ResponseWriter, request *http.Request) {
+		var marks opening
+		if decodeError := json.NewDecoder(request.Body).Decode(&marks); decodeError != nil {
+			http.Error(writer, "the re-trim isn't JSON: "+decodeError.Error(), http.StatusBadRequest)
+			return
+		}
+		planned, planError := planRetrim(request.Context(), home, data, request.PathValue("title"), marks)
+		switch {
+		case errors.Is(planError, fs.ErrNotExist):
+			http.Error(writer, planError.Error(), http.StatusNotFound)
+			return
+		case errors.Is(planError, errNotSaved), errors.Is(planError, errOpensElsewhere):
+			http.Error(writer, planError.Error(), http.StatusConflict)
+			return
+		case errors.Is(planError, errNotMoved), errors.Is(planError, errEndsBeforeStart), errors.Is(planError, errOutsideMoment):
+			http.Error(writer, planError.Error(), http.StatusBadRequest)
+			return
+		case planError != nil:
+			http.Error(writer, planError.Error(), http.StatusInternalServerError)
+			return
+		}
+		library, listError := listLibrary(request.Context(), home, data)
+		if listError != nil {
+			http.Error(writer, listError.Error(), http.StatusInternalServerError)
+			return
+		}
+		var added save
+		if heldError := saves.unless(holdsMoment(library, planned.Title), errRetrimOnItsWay, func() error {
+			added = saves.appendSave(planned)
+			return nil
+		}); heldError != nil {
+			http.Error(writer, heldError.Error(), http.StatusConflict)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(writer).Encode(added)
 	})
 	mux.HandleFunc("GET /api/moments/{title}/poster", func(writer http.ResponseWriter, request *http.Request) {
 		file, openError := openMoment(home, request.PathValue("title"))
@@ -385,12 +475,207 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 			http.Error(writer, renameError.Error(), notFoundOrServerError(renameError))
 			return
 		}
+		if sharing != nil {
+			sharing.poke()
+		}
 		writer.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(writer).Encode(moment{Title: title})
 	})
 	mux.HandleFunc("DELETE /api/moments/{title}", func(writer http.ResponseWriter, request *http.Request) {
-		if deleteError := deleteMoment(home, data, request.PathValue("title")); deleteError != nil {
+		title := request.PathValue("title")
+		library, listError := listLibrary(request.Context(), home, data)
+		if listError != nil {
+			http.Error(writer, listError.Error(), http.StatusInternalServerError)
+			return
+		}
+		held := holdsMoment(library, title)
+		deleteError := saves.unless(held, errHeldByRetrim, func() error { return nil })
+		if index := slices.IndexFunc(library, func(listed moment) bool { return listed.Title == title }); deleteError == nil && sharing != nil && index >= 0 && library[index].Identity != "" {
+			deleteError = sharing.endAll(request.Context(), library[index].Identity)
+		}
+		if deleteError == nil {
+			deleteError = saves.unless(held, errHeldByRetrim, func() error { return deleteMoment(home, data, title) })
+		}
+		if deleteError == nil && sharing != nil {
+			sharing.poke()
+		}
+		switch {
+		case errors.Is(deleteError, errHeldByRetrim):
+			http.Error(writer, deleteError.Error(), http.StatusConflict)
+			return
+		case errors.Is(deleteError, errSharedUnreached):
+			http.Error(writer, deleteError.Error(), http.StatusServiceUnavailable)
+			return
+		case deleteError != nil:
 			http.Error(writer, deleteError.Error(), notFoundOrServerError(deleteError))
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/plays", func(writer http.ResponseWriter, request *http.Request) {
+		report, readError := readReport(http.MaxBytesReader(writer, request.Body, maxReportBytes))
+		var oversized *http.MaxBytesError
+		switch {
+		case errors.As(readError, &oversized):
+			http.Error(writer, readError.Error(), http.StatusRequestEntityTooLarge)
+			return
+		case readError != nil:
+			http.Error(writer, readError.Error(), http.StatusBadRequest)
+			return
+		}
+		if logError := logPlay(home, report); logError != nil {
+			slog.Error("can't log a Play", "moment", report.Moment, "err", logError)
+			http.Error(writer, "the Play couldn't be logged", http.StatusInternalServerError)
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /api/stats", func(writer http.ResponseWriter, request *http.Request) {
+		year, parseError := strconv.Atoi(request.URL.Query().Get("year"))
+		if parseError != nil {
+			http.Error(writer, "year isn't a year", http.StatusBadRequest)
+			return
+		}
+		plays, readError := countedPlays(home)
+		if readError != nil {
+			http.Error(writer, readError.Error(), http.StatusInternalServerError)
+			return
+		}
+		library, listError := listLibrary(request.Context(), home, data)
+		if listError != nil {
+			http.Error(writer, listError.Error(), http.StatusInternalServerError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(statsFor(plays, library, year, time.Now()))
+	})
+	mux.HandleFunc("GET /api/sharing", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(map[string]bool{"setUp": shareBucket != nil})
+	})
+	sharedMomentOf := func(writer http.ResponseWriter, request *http.Request) (moment, bool) {
+		if sharing == nil {
+			http.Error(writer, "sharing isn't set up", http.StatusConflict)
+			return moment{}, false
+		}
+		listed, _, findError := listedMoment(request.Context(), home, data, byTitle(request.PathValue("title")))
+		switch {
+		case findError != nil:
+			http.Error(writer, findError.Error(), notFoundOrServerError(findError))
+			return moment{}, false
+		case listed.Identity == "":
+			http.Error(writer, errNoIdentity.Error(), http.StatusConflict)
+			return moment{}, false
+		}
+		return listed, true
+	}
+	mux.HandleFunc("POST /api/moments/{title}/links", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		var asked struct{ Name, Expiry string }
+		if decodeError := json.NewDecoder(request.Body).Decode(&asked); decodeError != nil && decodeError != io.EOF {
+			http.Error(writer, "the link isn't JSON: "+decodeError.Error(), http.StatusBadRequest)
+			return
+		}
+		days, known := expiryDays[asked.Expiry]
+		if !known {
+			http.Error(writer, unknownExpiry, http.StatusBadRequest)
+			return
+		}
+		made, addError := sharing.add(listed, asked.Name, days)
+		if addError != nil {
+			http.Error(writer, addError.Error(), http.StatusInternalServerError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(writer).Encode(made)
+	})
+	mux.HandleFunc("GET /api/moments/{title}/links", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		fetchContext, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+		sharing.fetchCounts(fetchContext, listed.Identity)
+		cancel()
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(sharing.links(listed.Identity))
+	})
+	refuseLink := func(writer http.ResponseWriter, failure error) {
+		status := http.StatusInternalServerError
+		switch failure {
+		case errNoLink:
+			status = http.StatusNotFound
+		case errLinkNotFailed, errLinkEnded, errLinkNotLive:
+			status = http.StatusConflict
+		}
+		http.Error(writer, failure.Error(), status)
+	}
+	mux.HandleFunc("POST /api/moments/{title}/links/{token}/retry", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		retried, retryError := sharing.retry(listed.Identity, request.PathValue("token"))
+		if retryError != nil {
+			refuseLink(writer, retryError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(writer).Encode(retried)
+	})
+	mux.HandleFunc("PATCH /api/moments/{title}/links/{token}", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		var asked struct{ Name, Expiry *string }
+		if decodeError := json.NewDecoder(request.Body).Decode(&asked); decodeError != nil {
+			http.Error(writer, "the change isn't JSON: "+decodeError.Error(), http.StatusBadRequest)
+			return
+		}
+		var days *int
+		if asked.Expiry != nil {
+			askedDays, known := expiryDays[*asked.Expiry]
+			if !known {
+				http.Error(writer, unknownExpiry, http.StatusBadRequest)
+				return
+			}
+			days = &askedDays
+		}
+		changed, changeError := sharing.change(listed.Identity, request.PathValue("token"), asked.Name, days)
+		if changeError != nil {
+			refuseLink(writer, changeError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(changed)
+	})
+	mux.HandleFunc("POST /api/moments/{title}/links/{token}/revoke", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		revoking, revokeError := sharing.revoke(listed.Identity, request.PathValue("token"))
+		if revokeError != nil {
+			refuseLink(writer, revokeError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(writer).Encode(revoking)
+	})
+	mux.HandleFunc("DELETE /api/moments/{title}/links/{token}", func(writer http.ResponseWriter, request *http.Request) {
+		listed, found := sharedMomentOf(writer, request)
+		if !found {
+			return
+		}
+		if dismissError := sharing.dismiss(listed.Identity, request.PathValue("token")); dismissError != nil {
+			refuseLink(writer, dismissError)
 			return
 		}
 		writer.WriteHeader(http.StatusNoContent)
@@ -401,6 +686,10 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 	})
 	return mux, nil
 }
+
+var expiryDays = map[string]int{"7d": 7, "": 30, "30d": 30, "never": 0}
+
+const unknownExpiry = `expiry isn't "7d", "30d" or "never"`
 
 func notFoundOrServerError(failure error) int {
 	if errors.Is(failure, fs.ErrNotExist) {

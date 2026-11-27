@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,13 +124,24 @@ func main() {
 		fmt.Fprintf(results, "%s\n", strings.TrimRight(string(line), "\n"))
 	})
 
+	appPort, error := os.ReadFile(filepath.Join(filepath.Dir(executable), "port"))
+	if error != nil {
+		log.Fatal(error)
+	}
+	appProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:" + strings.TrimSpace(string(appPort))})
+	appListener := listen(filepath.Join(folder, "app-port"))
+	go func() { log.Fatal(http.Serve(appListener, appProxy)) }()
+	log.Fatal(http.Serve(listen(filepath.Join(folder, "port")), routes))
+}
+
+func listen(portFile string) net.Listener {
 	listener, error := net.Listen("tcp", ":0")
 	if error != nil {
 		log.Fatal(error)
 	}
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
-	if error := os.WriteFile(filepath.Join(folder, "port"), []byte(port), 0o644); error != nil {
+	if error := os.WriteFile(portFile, []byte(port), 0o644); error != nil {
 		log.Fatal(error)
 	}
-	log.Fatal(http.Serve(listener, routes))
+	return listener
 }

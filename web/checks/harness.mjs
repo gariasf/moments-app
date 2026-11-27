@@ -1,14 +1,18 @@
 // The browser-check harness (#16): opens a check page from this folder in the system WebKit and in
 // headless Chrome on the Mac, both muted, and returns what the page posts back to /results. It needs
 // no packages: a short Swift program drives WebKit, and Node's own WebSocket drives Chrome.
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	createReadStream,
+	existsSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
@@ -20,6 +24,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+// CI's image and FFmpeg (.github/workflows/ci.yml), on amd64 like CI and the Umbrel.
+const IMAGE =
+	"debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad";
+const FFMPEG_VERSION = "7:7.1.5-0+deb13u1";
 const LIMIT_S = 60; // for a page to post its results, unless runPage is given another
 const TYPES = {
 	".html": "text/html; charset=utf-8",
@@ -50,52 +58,127 @@ export function onUmbrel(command, input = "") {
 	);
 }
 
+// Gives the folder the shell `lines` ran in, under CI's FFmpeg in Docker, and what they printed.
+export function makeMedia(lines) {
+	const script = [
+		`apt-get update -qq && apt-get install -qq -y --no-install-recommends ffmpeg=${FFMPEG_VERSION} >/dev/null`,
+		...lines,
+	].join("\n");
+	const folder = join(
+		tmpdir(),
+		`moments-media-${createHash("sha256")
+			.update(IMAGE + script)
+			.digest("hex")
+			.slice(0, 12)}`,
+	);
+	if (!existsSync(folder)) {
+		console.log("Making the media with FFmpeg 7.1.5 in Docker");
+		const work = mkdtempSync(`${folder}-`);
+		const made = spawnSync(
+			"docker",
+			[
+				"run",
+				"--rm",
+				"--platform",
+				"linux/amd64",
+				"-e",
+				"DEBIAN_FRONTEND=noninteractive",
+				"-v",
+				`${work}:/out`,
+				"-w",
+				"/out",
+				IMAGE,
+				"sh",
+				"-ec",
+				script,
+			],
+			{ encoding: "utf8" },
+		);
+		if (made.status !== 0) {
+			rmSync(work, { recursive: true, force: true });
+			console.log(`FFmpeg in Docker exited with ${made.status ?? made.error}`);
+			console.log(made.stderr?.trimEnd().split("\n").slice(-15).join("\n"));
+			process.exit(1);
+		}
+		writeFileSync(join(work, "output.txt"), made.stdout);
+		renameSync(work, folder);
+	}
+	return { folder, output: readFileSync(join(folder, "output.txt"), "utf8") };
+}
+
 /**
  * Opens `page`, a file in this folder with any query, in both engines at once. The files in
  * `media` are served under /media/, the UI's modules in web/src under /src/ as JavaScript, and
- * requests under /api/ go on to the Moments server at the URL `api`. Each engine gives what its
- * page posted (`{ results }` or `{ error }`) within `limitS` seconds, or an `error` saying why
- * nothing came, and a `log` of what the engine said.
+ * any other path that isn't a file here goes on to `api`: the URL of the Moments server, the app
+ * and its /api/ alike, or a function taking a Request and giving a Response, a Worker's fetch
+ * handler say, whose headers all reach the engine. The page hides and shows itself with
+ * `setHidden`: in WebKit `window.webkit.messageHandlers.setHidden.postMessage(true)`, in Chrome
+ * `window.setHidden("true")`. It taps an element, with the gesture sound needs, with `tap` and
+ * the element's selector, the same way; with `tap` in the page's query, sound needs a gesture
+ * in both engines and WebKit's view stays muted. `script`, when given, runs at the start of
+ * every document the engines load, unbound by
+ * the page's Content Security Policy.
+ * Each engine gives what its page posted (`{ results }` or `{ error }`) within `limitS` seconds,
+ * or an `error` saying why nothing came, and a `log` of what the engine said.
  */
-export async function runPage(page, media, api, limitS = LIMIT_S) {
+export async function runPage(page, media, api, limitS = LIMIT_S, script) {
 	const posts = {
 		webkit: Promise.withResolvers(),
 		chrome: Promise.withResolvers(),
 	};
-	const server = createServer(async (req, res) => {
-		const { pathname, searchParams } = new URL(req.url, "http://localhost");
-		if (req.method === "POST" && pathname === "/results") {
+	const server = createServer(async (request, response) => {
+		const { pathname, searchParams } = new URL(request.url, "http://localhost");
+		if (request.method === "POST" && pathname === "/results") {
 			const body = [];
-			for await (const chunk of req) body.push(chunk);
+			for await (const chunk of request) body.push(chunk);
 			posts[searchParams.get("engine")]?.resolve(
 				JSON.parse(Buffer.concat(body)),
 			);
-			return res.writeHead(204).end();
+			return response.writeHead(204).end();
 		}
-		if (api && pathname.startsWith("/api/"))
-			return proxy(req, res, new URL(req.url, api));
 		if (pathname.startsWith("/src/") && pathname.endsWith(".ts"))
-			return serveModule(res, join(import.meta.dirname, "..", pathname));
+			return serveModule(response, join(import.meta.dirname, "..", pathname));
 		const inMedia = pathname.startsWith("/media/");
 		const path = inMedia
 			? join(media, pathname.slice(7))
 			: join(import.meta.dirname, pathname);
-		serve(req, res, path);
+		if (api && !inMedia && !isFile(path)) return proxy(request, response, api);
+		serve(request, response, path);
 	});
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
 	const url = `http://127.0.0.1:${server.address().port}/${page}${page.includes("?") ? "&" : "?"}engine=`;
-	const tmp = mkdtempSync(join(tmpdir(), "moments-check-"));
+	const temporaryFolder = mkdtempSync(join(tmpdir(), "moments-check-"));
 	try {
 		const [webkit, chrome] = await Promise.all([
-			inWebKit(`${url}webkit`, posts.webkit.promise, tmp, limitS),
-			inChrome(`${url}chrome`, posts.chrome.promise, tmp, limitS),
+			inWebKit(
+				`${url}webkit`,
+				posts.webkit.promise,
+				temporaryFolder,
+				limitS,
+				script,
+			),
+			inChrome(
+				`${url}chrome`,
+				posts.chrome.promise,
+				temporaryFolder,
+				limitS,
+				script,
+			),
 		]);
 		return { webkit, chrome };
 	} finally {
 		server.close();
 		server.closeAllConnections();
-		rmSync(tmp, { recursive: true, force: true });
+		rmSync(temporaryFolder, { recursive: true, force: true });
+	}
+}
+
+function isFile(path) {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
 	}
 }
 
@@ -131,23 +214,38 @@ function serve(req, res, path) {
 	createReadStream(path, { start, end }).pipe(res);
 }
 
-// The Moments server's answer at url, passed on as it streams. A page that reads slowly holds
-// the server back, and one that closes closes it.
-async function proxy(request, response, url) {
+// The answer of api, a server's URL or a fetch handler, passed on as it streams. A page that
+// reads slowly holds the server back, and one that closes closes it.
+async function proxy(request, response, api) {
 	const closed = new AbortController();
 	response.on("close", () => closed.abort());
+	const handler = typeof api === "function" ? api : undefined;
 	try {
-		const answer = await fetch(url, {
-			signal: closed.signal,
-			headers: request.headers.range ? { Range: request.headers.range } : {},
-		});
-		const headers = {
-			"Content-Type": answer.headers.get("Content-Type") ?? "text/plain",
-		};
+		const hasBody = !["GET", "HEAD"].includes(request.method);
+		const asked = new Request(
+			new URL(request.url, handler ? "https://check.localhost" : api),
+			{
+				method: request.method,
+				signal: closed.signal,
+				headers: Object.fromEntries(
+					["range", "content-type"]
+						.filter((name) => request.headers[name])
+						.map((name) => [name, request.headers[name]]),
+				),
+				body: hasBody ? Readable.toWeb(request) : undefined,
+				duplex: "half",
+			},
+		);
+		const answer = await (handler ? handler(asked) : fetch(asked));
+		const headers = handler
+			? Object.fromEntries(answer.headers)
+			: { "Content-Type": answer.headers.get("Content-Type") ?? "text/plain" };
 		for (const name of ["Accept-Ranges", "Content-Range", "Content-Length"]) {
-			if (answer.headers.has(name)) headers[name] = answer.headers.get(name);
+			if (!handler && answer.headers.has(name))
+				headers[name] = answer.headers.get(name);
 		}
 		response.writeHead(answer.status, headers);
+		if (!answer.body) return response.end();
 		await pipeline(Readable.fromWeb(answer.body), response);
 	} catch {
 		response.destroy();
@@ -178,8 +276,10 @@ function serveModule(res, path) {
 }
 
 // WebKit in a small window that stays visible, floats, and never takes focus (wkrun.swift).
-async function inWebKit(url, posted, tmp, limitS) {
-	const wkrun = join(tmp, "wkrun");
+async function inWebKit(url, posted, temporaryFolder, limitS, script) {
+	const wkrun = join(temporaryFolder, "wkrun");
+	const scriptFile = join(temporaryFolder, "script.js");
+	if (script) writeFileSync(scriptFile, script);
 	try {
 		await promisify(execFile)("swiftc", [
 			join(import.meta.dirname, "wkrun.swift"),
@@ -193,20 +293,27 @@ async function inWebKit(url, posted, tmp, limitS) {
 		};
 	}
 	const log = [];
-	const webkit = launch(wkrun, [url, String(limitS + 10)]);
+	const webkit = launch(wkrun, [
+		url,
+		String(limitS + 10),
+		...(script ? [scriptFile] : []),
+	]);
 	webkit.stderr.on("data", (text) => log.push(...lines(text)));
 	return outcome(webkit, posted, log, limitS);
 }
 
 // Headless Chrome, driven over its DevTools socket. Its log is what the page logged, since what
 // Chrome itself prints is noise.
-async function inChrome(url, posted, tmp, limitS) {
+async function inChrome(url, posted, temporaryFolder, limitS, script) {
 	const log = [];
 	const chrome = launch(CHROME, [
 		"--headless",
 		"--mute-audio",
 		"--remote-debugging-port=0",
-		`--user-data-dir=${join(tmp, "chrome")}`,
+		`--user-data-dir=${join(temporaryFolder, "chrome")}`,
+		...(new URL(url).searchParams.has("tap")
+			? ["--autoplay-policy=document-user-activation-required"]
+			: []),
 	]);
 	try {
 		const port = await new Promise((resolve, reject) => {
@@ -226,15 +333,35 @@ async function inChrome(url, posted, tmp, limitS) {
 				30_000,
 			).unref();
 		});
-		const tab = await (
-			await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, {
-				method: "PUT",
-			})
-		).json();
+		const endpoints = `http://127.0.0.1:${port}/json`;
+		const newTab = async () =>
+			(await fetch(`${endpoints}/new?about:blank`, { method: "PUT" })).json();
+		const activate = (id) => fetch(`${endpoints}/activate/${id}`);
+		const tab = await newTab();
+		let cover;
+		const setHidden = async (hidden) => {
+			if (!hidden) return activate(tab.id);
+			cover ??= await newTab();
+			return activate(cover.id);
+		};
 		const send = await devtools(tab.webSocketDebuggerUrl, (event) => {
+			const { name, payload } = event.params ?? {};
+			if (event.method === "Runtime.bindingCalled" && name === "tap")
+				return send("Runtime.evaluate", {
+					expression: `document.querySelector(${JSON.stringify(payload)}).click()`,
+					userGesture: true,
+				});
+			if (event.method === "Runtime.bindingCalled")
+				return setHidden(payload === "true");
 			const line = describe(event);
 			if (line) log.push(line);
 		});
+		await send("Runtime.addBinding", { name: "setHidden" });
+		await send("Runtime.addBinding", { name: "tap" });
+		if (script) {
+			await send("Page.enable");
+			await send("Page.addScriptToEvaluateOnNewDocument", { source: script });
+		}
 		await send("Runtime.enable");
 		await send("Log.enable");
 		await send("Page.navigate", { url });
