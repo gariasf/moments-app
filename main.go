@@ -459,6 +459,7 @@ func newHandler(home *os.Root, data string) (http.Handler, error) {
 			return
 		}
 		writer.Header().Set("Content-Type", "video/mp4")
+		writer.Header().Set("Cache-Control", "no-cache")
 		if request.URL.Query().Has("download") {
 			writer.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": request.PathValue("title") + ".mp4"}))
 		}

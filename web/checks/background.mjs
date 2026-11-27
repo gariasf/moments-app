@@ -8,8 +8,9 @@ const START_SECONDS = 40;
 const LENGTH_SECONDS = 3;
 const PREFIX = "background-check-";
 const SAVES_TIMEOUT_SECONDS = 120;
-const PAGE_TIMEOUT_SECONDS = 90;
+const PAGE_TIMEOUT_SECONDS = 150;
 const HIDDEN_MS = 10_000;
+const MAX_GAP_MS = 500;
 const LOOPS_WHILE_HIDDEN = 2;
 const MAX_AHEAD_SECONDS = 1.5;
 
@@ -75,6 +76,7 @@ const runs = await runPage(
 	`background.html?${new URLSearchParams([
 		["sound", ""],
 		["hiddenMs", HIDDEN_MS],
+		["maxGapMs", MAX_GAP_MS],
 		...engines.flatMap((engine) =>
 			titles[engine].map((title) => [engine, title]),
 		),
@@ -95,8 +97,9 @@ for (const engine of engines) {
 		continue;
 	}
 	const [title, nextTitle] = titles[engine];
-	const { single, queue } = results;
-	const returnProblems = (what, returned) => [
+	const { single, appSwitch, desktop, queue, desktopQueue } = results;
+	const runProblems = (what, { silent, returned }) => [
+		silent && `${what}: went silent while hidden for over ${MAX_GAP_MS} ms`,
 		!returned.samePlayer && `${what}: the player was replaced while hidden`,
 		returned.paused && `${what}: paused once shown again`,
 		returned.muted && `${what}: muted once shown again`,
@@ -105,16 +108,31 @@ for (const engine of engines) {
 		!(returned.aheadSeconds <= MAX_AHEAD_SECONDS) &&
 			`${what}: shown again ${returned.aheadSeconds} s from where it was hidden, want ${MAX_AHEAD_SECONDS} s at most`,
 	];
+	const loopProblems = (what, { loops }) => [
+		loops < LOOPS_WHILE_HIDDEN &&
+			`${what}: ${loops} Loops while hidden, want ${LOOPS_WHILE_HIDDEN} or more`,
+	];
+	const videoKeptProblems = (what, { eventCounts }) => [
+		eventCounts.soundPlay > 0 &&
+			`${what}: the sound element played while hidden, want the video kept`,
+	];
 	const found = [
 		results.muted && "the Moment played muted, want sound",
-		single.silent && "single: went silent while hidden",
-		single.loops < LOOPS_WHILE_HIDDEN &&
-			`single: ${single.loops} Loops while hidden, want ${LOOPS_WHILE_HIDDEN} or more`,
-		...returnProblems("single", single.returned),
-		queue.silent && "Queue: went silent while hidden",
+		...runProblems("single", single),
+		...loopProblems("single", single),
+		...runProblems("app switch", appSwitch),
+		...loopProblems("app switch", appSwitch),
+		...runProblems("desktop", desktop),
+		...videoKeptProblems("desktop", desktop),
+		desktop.eventCounts.pause + desktop.eventCounts.play > 0 &&
+			`desktop: the video paused ${desktop.eventCounts.pause} and played ${desktop.eventCounts.play} times while hidden, want neither`,
+		...runProblems("Queue", queue),
 		queue.titles.join(" → ") !== `${title} → ${nextTitle}` &&
 			`Queue: played ${queue.titles.join(" → ")} while hidden, want ${title} → ${nextTitle}`,
-		...returnProblems("Queue", queue.returned),
+		...runProblems("desktop Queue", desktopQueue),
+		...videoKeptProblems("desktop Queue", desktopQueue),
+		desktopQueue.titles.length !== 2 &&
+			`desktop Queue: played ${desktopQueue.titles.join(" → ")} while hidden, want one step`,
 		results.pictureInPictureButton !== results.pictureInPictureOffered &&
 			`a Picture-in-Picture button ${results.pictureInPictureButton ? "shown" : "missing"} where the browser ${results.pictureInPictureOffered ? "offers" : "doesn't offer"} it`,
 		results.sessionTitle !== title &&
@@ -127,7 +145,7 @@ for (const engine of engines) {
 	const describe = ({ silent, returned }) =>
 		`${silent ? "went silent" : "kept its sound"}; shown again ${returned.paused ? "paused" : "playing"}, ${returned.muted ? "muted" : "unmuted"}, ${returned.aheadSeconds.toFixed(2)} s on`;
 	console.log(
-		`${engine}: sound ${results.muted ? "off" : "on"}; hidden ${HIDDEN_MS / 1000} s: ${single.loops} Loops, ${describe(single)}; Queue hidden: ${queue.titles.join(" → ")}, ${describe(queue)}; Picture in Picture offered ${results.pictureInPictureOffered}, button ${results.pictureInPictureButton}; media session "${results.sessionTitle}"`,
+		`${engine}: sound ${results.muted ? "off" : "on"}; hidden ${HIDDEN_MS / 1000} s, paused as on lock: ${single.loops} Loops, ${describe(single)}; paused as on app switch: ${appSwitch.loops} Loops, ${describe(appSwitch)}; not paused: video paused ${desktop.eventCounts.pause}, sound played ${desktop.eventCounts.soundPlay}, ${describe(desktop)}; Queue hidden: ${queue.titles.join(" → ")}, ${describe(queue)}; not paused: ${desktopQueue.titles.join(" → ")}, sound played ${desktopQueue.eventCounts.soundPlay}, ${describe(desktopQueue)}; Picture in Picture offered ${results.pictureInPictureOffered}, button ${results.pictureInPictureButton}; media session "${results.sessionTitle}"`,
 	);
 }
 if (problems.length) {
@@ -135,6 +153,6 @@ if (problems.length) {
 	process.exitCode = 1;
 } else {
 	console.log(
-		"pass: with sound, a video paused as iOS pauses it on lock hands its sound on: the Moment loops, a Queue moves on, and the player comes back where it was, in both engines",
+		"pass: with sound, a video paused as iOS pauses it on lock or app switch hands its sound on, one left playing keeps it: the Moment loops, a Queue moves on, and the player comes back where it was, in both engines",
 	);
 }

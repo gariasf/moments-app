@@ -94,6 +94,7 @@ export function MomentPlayer({
 	const sound = useRef<HTMLAudioElement>(null);
 	const handedOff = useRef(false);
 	const videoPausedAtMs = useRef(Number.NEGATIVE_INFINITY);
+	const pausedByOwner = useRef(false);
 	const elementHoldingMoment = () =>
 		handedOff.current ? sound.current : video.current;
 	const [index, setIndex] = useState(0);
@@ -143,35 +144,41 @@ export function MomentPlayer({
 		counted.current = undefined;
 	};
 	const skip = (offset: number) => playAt(indexAfter(offset));
+	const handOffSound = () => {
+		const videoElement = video.current;
+		const soundElement = sound.current;
+		if (
+			!videoElement ||
+			!soundElement ||
+			handedOff.current ||
+			pausedByOwner.current
+		)
+			return;
+		const clock = clockOf(videoElement);
+		if (clock.muted || clock.pictureInPicture || clock.airPlay) return;
+		count();
+		soundElement.currentTime = videoElement.currentTime;
+		handedOff.current = true;
+		soundElement.play().catch(() => {
+			handedOff.current = false;
+			videoElement.muted = false;
+			videoElement.play().catch(() => null);
+		});
+		videoElement.pause();
+		// WebKit's Now Playing prefers an unmuted <video>, paused or not, to the <audio>.
+		videoElement.muted = true;
+	};
 	const followVisibility = () => {
 		const videoElement = video.current;
 		const soundElement = sound.current;
 		if (!videoElement || !soundElement) return;
 		if (document.hidden) {
-			const clock = clockOf(videoElement);
 			// iOS may pause the video for the lock before the page hears it is hidden.
-			const wasPlaying =
-				!videoElement.paused ||
-				performance.now() - videoPausedAtMs.current < LOCK_PAUSE_GRACE_MS;
 			if (
-				handedOff.current ||
-				!wasPlaying ||
-				clock.muted ||
-				clock.pictureInPicture ||
-				clock.airPlay
+				videoElement.paused &&
+				performance.now() - videoPausedAtMs.current < LOCK_PAUSE_GRACE_MS
 			)
-				return;
-			count();
-			soundElement.currentTime = videoElement.currentTime;
-			handedOff.current = true;
-			soundElement.play().catch(() => {
-				handedOff.current = false;
-				videoElement.muted = false;
-				videoElement.play().catch(() => null);
-			});
-			videoElement.pause();
-			// WebKit's Now Playing prefers an unmuted <video>, paused or not, to the <audio>.
-			videoElement.muted = true;
+				handOffSound();
 		} else if (handedOff.current) {
 			count();
 			handedOff.current = false;
@@ -256,9 +263,31 @@ export function MomentPlayer({
 				action,
 				asQueue ? () => latest.current.skip(offset) : null,
 			);
+		mediaSession.setActionHandler("play", () => {
+			latest.current
+				.elementHoldingMoment()
+				?.play()
+				.catch(() => null);
+		});
+		// A pause the owner asks for while hidden must not hand the sound on.
+		mediaSession.setActionHandler("pause", () => {
+			pausedByOwner.current = !handedOff.current;
+			latest.current.elementHoldingMoment()?.pause();
+		});
+		// WebKit sends every remote command to the page once it has any handler.
+		mediaSession.setActionHandler("seekto", ({ seekTime }) => {
+			const element = latest.current.elementHoldingMoment();
+			if (element && seekTime !== undefined) element.currentTime = seekTime;
+		});
 		return () => {
 			mediaSession.metadata = null;
-			for (const [action] of tracks)
+			for (const action of [
+				"previoustrack",
+				"nexttrack",
+				"play",
+				"pause",
+				"seekto",
+			] as const)
 				mediaSession.setActionHandler(action, null);
 		};
 	}, [title, sourceName, asQueue]);
@@ -477,8 +506,13 @@ export function MomentPlayer({
 							)
 						}
 						onPlaying={(event) => onPlaying(event.currentTarget)}
-						onPause={() => {
+						onPlay={() => {
+							pausedByOwner.current = false;
+						}}
+						onPause={(event) => {
 							videoPausedAtMs.current = performance.now();
+							const { paused, ended } = event.currentTarget;
+							if (document.hidden && paused && !ended) handOffSound();
 						}}
 						onTimeUpdate={count}
 						onSeeking={() => {

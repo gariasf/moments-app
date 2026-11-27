@@ -30,6 +30,7 @@
 			const engine = params.get("engine");
 			const [title, nextTitle] = params.getAll(engine);
 			const hiddenMs = Number(params.get("hiddenMs"));
+			const maxGapMs = Number(params.get("maxGapMs"));
 			const frame = document.getElementById("app");
 			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -63,28 +64,39 @@
 			const find = (what, selector) => until(what, 15_000, () => appDocument.querySelector(selector));
 			const playingTitle = () => app.navigator.mediaSession?.metadata?.title;
 
-			async function hideWhile(milliseconds) {
+			async function hideWhile(milliseconds, pauseWhen) {
 				const playerVideo = appDocument.querySelector("video");
-				// As iOS does to an audible <video> on lock, which may come before the page hears it is hidden.
-				if (!playerVideo.muted) playerVideo.pause();
+				const sound = appDocument.querySelector("audio");
+				const eventCounts = { pause: 0, play: 0, soundPlay: 0 };
+				const listeners = [
+					[playerVideo, "pause", () => eventCounts.pause++],
+					[playerVideo, "play", () => eventCounts.play++],
+					[sound, "play", () => eventCounts.soundPlay++],
+				];
+				// iOS pauses an audible <video> before the page hears a lock, and after it hears an app switch.
+				if (pauseWhen === "lock" && !playerVideo.muted) playerVideo.pause();
+				for (const [element, eventName, listener] of listeners) element.addEventListener(eventName, listener);
 				await setHidden(true);
+				if (pauseWhen === "app switch" && !playerVideo.muted) playerVideo.pause();
 				let loops = 0;
 				let silent = false;
+				let silentSinceMs;
 				const titles = [playingTitle()];
 				let previousSeconds;
-				for (const end = Date.now() + milliseconds; Date.now() < end; await sleep(200)) {
+				for (const end = Date.now() + milliseconds; Date.now() < end; await sleep(100)) {
 					const sounding = [...appDocument.querySelectorAll("video, audio")].find(
 						(element) => !element.paused && !element.muted,
 					);
-					silent ||= !sounding;
+					silentSinceMs = sounding ? undefined : (silentSinceMs ?? Date.now());
+					silent ||= silentSinceMs !== undefined && Date.now() - silentSinceMs > maxGapMs;
 					if (sounding) {
 						if (sounding.currentTime < previousSeconds) loops++;
 						previousSeconds = sounding.currentTime;
 					}
 					if (playingTitle() !== titles.at(-1)) titles.push(playingTitle());
 				}
-				const sound = appDocument.querySelector("audio");
-				const leftAtSeconds = sound && !sound.paused ? sound.currentTime : playerVideo.currentTime;
+				for (const [element, eventName, listener] of listeners) element.removeEventListener(eventName, listener);
+				const leftAtSeconds = !sound.paused ? sound.currentTime : playerVideo.currentTime;
 				await setHidden(false);
 				await sleep(500);
 				const shown = appDocument.querySelector("video");
@@ -92,11 +104,12 @@
 					loops,
 					silent,
 					titles,
+					eventCounts,
 					returned: {
 						samePlayer: shown === playerVideo,
 						paused: shown.paused,
 						muted: shown.muted,
-						soundPlaying: !!sound && !sound.paused,
+						soundPlaying: !sound.paused,
 						aheadSeconds: (shown.currentTime - leftAtSeconds + shown.duration) % shown.duration,
 					},
 				};
@@ -113,7 +126,9 @@
 			const pictureInPictureButton = !!appDocument.querySelector('button[aria-label="Picture in Picture"]');
 			const metadata = app.navigator.mediaSession?.metadata;
 			const muted = video.muted;
-			const single = await hideWhile(hiddenMs);
+			const single = await hideWhile(hiddenMs, "lock");
+			const appSwitch = await hideWhile(hiddenMs, "app switch");
+			const desktop = await hideWhile(hiddenMs, "never");
 
 			(await find("Close", 'button[aria-label="Close"]')).click();
 			await until("the Library again", 5000, () => app.location.href === libraryUrl);
@@ -125,13 +140,17 @@
 			playQueue.click();
 			const queueVideo = await find("Queue player", "video");
 			await until("Queue playing", 10_000, () => queueVideo.currentTime > 0.5);
-			const queue = await hideWhile(queueVideo.duration * 1000 + 1500);
+			const queue = await hideWhile(queueVideo.duration * 1000 + 1500, "lock");
+			const desktopQueue = await hideWhile((queueVideo.duration - queueVideo.currentTime) * 1000 + 1500, "never");
 
 			await post({
 				results: {
 					muted,
 					single,
+					appSwitch,
+					desktop,
 					queue,
+					desktopQueue,
 					pictureInPictureOffered,
 					pictureInPictureButton,
 					sessionTitle: metadata?.title,

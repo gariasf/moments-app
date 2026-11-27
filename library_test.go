@@ -239,6 +239,15 @@ func TestAMomentsFileAnswersRangeAndIfRangeRequests(t *testing.T) {
 			response.Status, response.Header.Get("Content-Type"), response.Header.Get("Accept-Ranges"), len(body), len(whole))
 	}
 	lastModified := response.Header.Get("Last-Modified")
+	if cacheControl := response.Header.Get("Cache-Control"); cacheControl != "no-cache" {
+		t.Errorf("the file answers Cache-Control %q, want no-cache", cacheControl)
+	}
+
+	response, body = fetchFile(title, map[string]string{"If-Modified-Since": lastModified})
+	if response.StatusCode != http.StatusNotModified || len(body) != 0 || response.Header.Get("Cache-Control") != "no-cache" {
+		t.Errorf("If-Modified-Since the file's Last-Modified answers %s, Cache-Control %q, %d bytes, want 304 Not Modified, no-cache, no body",
+			response.Status, response.Header.Get("Cache-Control"), len(body))
+	}
 
 	response, body = fetchFile(title, map[string]string{"Range": "bytes=100-199"})
 	if want := fmt.Sprintf("bytes 100-199/%d", len(whole)); response.StatusCode != http.StatusPartialContent || response.Header.Get("Content-Range") != want || !bytes.Equal(body, whole[100:200]) {
