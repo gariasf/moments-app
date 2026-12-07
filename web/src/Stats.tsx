@@ -3,38 +3,19 @@ import { ChartNoAxesColumn, ChevronLeft, ChevronRight } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { readAddress } from "./address";
-import { type ListedMoment, madeIn } from "./made";
-import { getJSON } from "./player";
-import { goTo, type LibraryMoment, Toolbar, useShell } from "./Shell";
+import {
+	listMoments,
+	type Moment,
+	posterUrl,
+	type YearStats,
+	yearStats,
+} from "./api";
+import { EmptyScreen } from "./EmptyScreen";
+import { madeIn } from "./made";
+import { Poster } from "./Poster";
+import { goTo, useShell } from "./shellContext";
+import { Toolbar } from "./Toolbar";
 import { useTabTitle } from "./title";
-
-type YearStats = {
-	years: number[];
-	watchedSeconds: number;
-	moments: number;
-	plays: number;
-	secondsPerPlay: number;
-	loops: number;
-	loopsPerPlay: number;
-	daysWatched: number;
-	days: number;
-	wall: { title: string; plays: number; watchedSeconds: number }[];
-	source: {
-		name: string;
-		plays: number;
-		watchedSeconds: number;
-		moments: string[];
-		next: { name: string; plays: number; watchedSeconds: number }[];
-	} | null;
-	longestStay: {
-		title: string;
-		started: string;
-		watchedSeconds: number;
-		loops: number;
-	} | null;
-	when: { hour: number; weekday: string } | null;
-	streak: { days: number; from: string; to: string; played: string[] } | null;
-};
 
 const statementClass =
 	"text-balance font-heading text-3xl leading-[1.1] md:text-4xl";
@@ -69,17 +50,14 @@ export function Stats() {
 	const [shown, setShown] = useState<{
 		year: number;
 		stats: YearStats;
-		library: (ListedMoment & LibraryMoment)[];
+		library: Moment[];
 	}>();
 	const [error, setError] = useState("");
 
 	useEffect(() => {
 		goTo({ ...readAddress(location.search), year }, "replace");
 		const abort = new AbortController();
-		Promise.all([
-			getJSON<YearStats>(`/api/stats?year=${year}`, abort.signal),
-			getJSON<(ListedMoment & LibraryMoment)[]>("/api/moments", abort.signal),
-		])
+		Promise.all([yearStats(year, abort.signal), listMoments(abort.signal)])
 			.then(([stats, library]) => {
 				setError("");
 				setShown({ year, stats, library });
@@ -130,7 +108,11 @@ export function Stats() {
 					{error}
 				</p>
 			) : !shown ? null : shown.stats.years.length === 0 ? (
-				<EmptyStats />
+				<EmptyScreen
+					icon={ChartNoAxesColumn}
+					heading="Nothing played yet"
+					sentence="Play a Moment from the Library. Each Play counts here from then on."
+				/>
 			) : (
 				<Year
 					{...shown}
@@ -151,7 +133,7 @@ function Year({
 }: {
 	year: number;
 	stats: YearStats;
-	library: ListedMoment[];
+	library: Moment[];
 	running: boolean;
 	onPlay: (title: string) => void;
 }) {
@@ -224,7 +206,7 @@ function Year({
 										place === 0 && "md:aspect-auto md:h-full",
 									)}
 								>
-									<Poster title={row.title} />
+									<MomentPoster title={row.title} />
 									<span className="absolute inset-x-0 bottom-0 flex flex-col bg-linear-to-t from-black/90 to-transparent p-2 pt-10 text-left text-white">
 										<span
 											className={cn(
@@ -290,7 +272,7 @@ function Year({
 							onClick={() => onPlay(stay.title)}
 							className="aspect-video overflow-hidden rounded-xl bg-black outline-none ring-1 ring-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50"
 						>
-							<Poster title={stay.title} />
+							<MomentPoster title={stay.title} />
 						</button>
 						<div>
 							<p className="font-semibold">{stay.title}</p>
@@ -355,7 +337,7 @@ function PosterStrip({
 						onClick={() => onPlay(title)}
 						className="block aspect-video w-36 overflow-hidden rounded-md bg-black outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
 					>
-						<Poster title={title} />
+						<MomentPoster title={title} />
 					</button>
 				</li>
 			))}
@@ -416,15 +398,15 @@ function YearCalendar({
 	);
 }
 
-function Poster({ title }: { title: string }) {
+function MomentPoster({ title }: { title: string }) {
+	const { library } = useShell();
 	return (
-		<img
-			src={`/api/moments/${encodeURIComponent(title)}/poster`}
-			alt=""
+		<Poster
+			src={posterUrl(
+				title,
+				library?.find((moment) => moment.title === title)?.start,
+			)}
 			loading="lazy"
-			onError={(event) => {
-				event.currentTarget.hidden = true;
-			}}
 			className="size-full object-cover"
 		/>
 	);
@@ -444,19 +426,5 @@ function Chapter({
 			</p>
 			{children}
 		</section>
-	);
-}
-
-function EmptyStats() {
-	return (
-		<main className="grid min-h-[70svh] place-items-center p-6 text-center">
-			<div className="flex max-w-sm flex-col items-center gap-2">
-				<ChartNoAxesColumn className="mb-2 size-10 text-muted-foreground" />
-				<h2 className="font-medium">Nothing played yet</h2>
-				<p className="text-balance text-muted-foreground text-sm">
-					Play a Moment from the Library. Each Play counts here from then on.
-				</p>
-			</div>
-		</main>
 	);
 }

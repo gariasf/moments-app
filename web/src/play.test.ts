@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	beginPlay,
+	clockOf,
 	deviceKind,
+	type MomentElement,
 	type Play,
+	queueIndexAfter,
 	reachEnd,
 	report,
 	seek,
+	tick,
 	timeUpdate,
 	type VideoClock,
 	withOffset,
@@ -244,5 +248,192 @@ test("a report of a Play in a Queue says so, with its seconds listened", () => {
 			watched_s: 5,
 			listened_s: 2.5,
 		},
+	);
+});
+
+type PageState = Parameters<typeof clockOf>[1];
+const shownPage: PageState = { hidden: false, pictureInPictureElement: null };
+const hiddenPage: PageState = { ...shownPage, hidden: true };
+const element = (
+	currentTime: number,
+	fields: Partial<MomentElement> = {},
+): MomentElement =>
+	({
+		currentTime,
+		duration: lengthSeconds,
+		muted: false,
+		...fields,
+	}) as MomentElement;
+const nextStarted = "2026-11-22T00:30:30.123+01:00";
+
+function ticked(
+	times: number[],
+	page = shownPage,
+	fields: Partial<MomentElement> = {},
+	queue = false,
+): Play {
+	return times
+		.slice(1)
+		.reduce(
+			(counting, timeSeconds) =>
+				tick(counting, clockOf(element(timeSeconds, fields), page), nextStarted)
+					.counting,
+			beginPlay(clockOf(element(times[0], fields), page), started, queue),
+		);
+}
+const secondsOf = ({ watchedSeconds, listenedSeconds }: Play) => ({
+	watchedSeconds,
+	listenedSeconds,
+});
+
+test("a tick while the page shows adds watched seconds", () => {
+	assert.deepEqual(secondsOf(ticked([0, 0.25, 0.5])), {
+		watchedSeconds: 0.5,
+		listenedSeconds: 0,
+	});
+});
+
+test("a tick while the page is hidden adds listened seconds", () => {
+	assert.deepEqual(secondsOf(ticked([0, 0.25, 0.5], hiddenPage)), {
+		watchedSeconds: 0,
+		listenedSeconds: 0.5,
+	});
+});
+
+test("a tick while muted adds watched seconds on a shown page, none on a hidden one", () => {
+	const muted = { muted: true };
+	assert.deepEqual(secondsOf(ticked([0, 0.25, 0.5], shownPage, muted)), {
+		watchedSeconds: 0.5,
+		listenedSeconds: 0,
+	});
+	assert.deepEqual(secondsOf(ticked([0, 0.25, 0.5], hiddenPage, muted)), {
+		watchedSeconds: 0,
+		listenedSeconds: 0,
+	});
+});
+
+test("a tick while paused adds nothing", () => {
+	assert.deepEqual(secondsOf(ticked([0, 0.25, 0.25, 0.25])), {
+		watchedSeconds: 0.25,
+		listenedSeconds: 0,
+	});
+});
+
+test("Picture in Picture by either API, and AirPlay, read as watched on a hidden page", () => {
+	const playing = element(5);
+	const elsewhere = [
+		clockOf(playing, { hidden: true, pictureInPictureElement: playing }),
+		clockOf(
+			element(5, { webkitPresentationMode: "picture-in-picture" }),
+			hiddenPage,
+		),
+		clockOf(
+			element(5, { webkitCurrentPlaybackTargetIsWireless: true }),
+			hiddenPage,
+		),
+	];
+	assert.deepEqual(
+		elsewhere.map(({ visible, pictureInPicture, airPlay }) => [
+			visible,
+			pictureInPicture,
+			airPlay,
+		]),
+		[
+			[false, true, false],
+			[false, true, false],
+			[false, false, true],
+		],
+	);
+	const anotherInPicture = clockOf(playing, {
+		hidden: true,
+		pictureInPictureElement: element(5),
+	});
+	assert.equal(anotherInPicture.pictureInPicture, false);
+	assert.deepEqual(clockOf(element(12.5), shownPage), {
+		timeSeconds: 12.5,
+		durationSeconds: lengthSeconds,
+		visible: true,
+		muted: false,
+		pictureInPicture: false,
+		airPlay: false,
+	});
+});
+
+const saved = {
+	identity: "2026-11-21T15:41:00.285305Z",
+	title: "Rain on the roof",
+};
+
+test("the first report of a Play goes out once it has seconds, or a Loop alone", () => {
+	const loopedOnly = reachEnd(beginPlay(at(30), started, true), at(30));
+	assert.deepEqual(
+		[
+			report(ticked([0, 0.25]), saved, "Mac")?.watched_s,
+			report(loopedOnly, saved, "Mac")?.loops,
+		],
+		[0.25, 1],
+	);
+});
+
+test("a Play with nothing new, fresh, paused or dropped, sends no report", () => {
+	const nothingNew = [
+		beginPlay(at(0), started, false),
+		ticked([0.25, 0.25, 0.25]),
+		ticked([0, 0.25, 0.5], hiddenPage, { muted: true }),
+	];
+	assert.deepEqual(
+		nothingNew.map((counted) => report(counted, saved, "Mac")),
+		[undefined, undefined, undefined],
+	);
+});
+
+test("no report goes out without a Play, or for a Moment without an identity", () => {
+	assert.equal(report(undefined, saved, "Mac"), undefined);
+	assert.equal(
+		report(ticked([0, 0.25]), { title: saved.title }, "Mac"),
+		undefined,
+	);
+});
+
+test("a tick counts the Play it's given, which goes on counting", () => {
+	const { ended, counting } = tick(ticked([0, 15]), at(20), nextStarted);
+	assert.equal(ended, undefined);
+	assert.equal(counting.watchedSeconds, 20);
+	assert.equal(counting.started, started);
+});
+
+test("a lap outside a Queue is a Loop of the same Play", () => {
+	const { ended, counting } = tick(
+		ticked([0, 15, 29.75]),
+		at(0.25),
+		nextStarted,
+	);
+	assert.equal(ended, undefined);
+	assert.equal(counting.loops, 1);
+	assert.equal(counting.started, started);
+});
+
+test("a Queue of one lapping its Moment ends the Play and begins the next, with nothing new", () => {
+	const lapping = ticked([0, 15, 29.75], shownPage, {}, true);
+	const { ended, counting } = tick(lapping, at(0.25), nextStarted);
+	assert.deepEqual(
+		{ loops: ended?.loops, started: ended?.started },
+		{ loops: 1, started },
+	);
+	assert.deepEqual(counting, beginPlay(at(0.25), nextStarted, true));
+	assert.equal(report(counting, saved, "Mac"), undefined);
+});
+
+test("after the last of the Queue comes the first, before the first the last, and a Queue of one has only its Moment", () => {
+	assert.deepEqual(
+		[
+			queueIndexAfter(1, 1, 3),
+			queueIndexAfter(2, 1, 3),
+			queueIndexAfter(0, -1, 3),
+			queueIndexAfter(2, -1, 3),
+			queueIndexAfter(0, 1, 1),
+			queueIndexAfter(0, -1, 1),
+		],
+		[2, 0, 2, 1, 0, 0],
 	);
 });

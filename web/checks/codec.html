@@ -10,33 +10,29 @@
 			}
 		</style>
 		<script>
-			// Results go to /results. An error the page doesn't catch, a syntax error included, ends the
-			// check with its message, in either engine, rather than leaving it to time out.
 			function post(body) {
 				const engine = new URLSearchParams(location.search).get("engine");
 				return fetch(`/results?engine=${engine}`, { method: "POST", body: JSON.stringify(body) });
 			}
-			addEventListener("error", (e) => post({ error: `the page threw ${e.message}` }));
-			addEventListener("unhandledrejection", (e) => post({ error: `the page threw ${e.reason}` }));
+			addEventListener("error", (event) => post({ error: `the page threw ${event.message}` }));
+			addEventListener("unhandledrejection", (event) => post({ error: `the page threw ${event.reason}` }));
 		</script>
 	</head>
 	<body>
 		<p id="status"></p>
 		<div id="stage"></div>
 		<script type="module">
-			// Plays each clip in ?clips= muted, one at a time, and posts whether it decodes.
-			const PLAYING_S = 0.5; // on the clock, once playback starts
-			const COLOURS = Number(new URLSearchParams(location.search).get("colours") ?? 16); // in a testsrc2 frame; a flat or empty one has 1
+			const PLAYING_SECONDS = 0.5;
+			const COLOURS = Number(new URLSearchParams(location.search).get("colours") ?? 16);
 			const status = document.getElementById("status");
 			const stage = document.getElementById("stage");
-			const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-			async function until(done, ms) {
-				const end = performance.now() + ms;
+			async function until(done, timeoutMs) {
+				const end = performance.now() + timeoutMs;
 				while (!done() && performance.now() < end) await sleep(50);
 			}
 
-			// Distinct colours in the frame on screen, read back through a canvas at 64x36.
 			function colours(video) {
 				const canvas = document.createElement("canvas");
 				canvas.width = 64;
@@ -51,11 +47,9 @@
 				return seen.size;
 			}
 
-			// What shows a clip decoded once its clock moves: a frame with real pixels for video; for
-			// audio, decoded bytes where the engine counts them (Chrome), else an audio track (WebKit).
 			async function evidence(video, file) {
 				const clock = `clock ${video.currentTime.toFixed(2)} s`;
-				if (video.currentTime < PLAYING_S) return { verdict: "fails", detail: `${clock}, stalled` };
+				if (video.currentTime < PLAYING_SECONDS) return { verdict: "fails", detail: `${clock}, stalled` };
 				if (file.endsWith(".mp4")) {
 					let count = 0;
 					await until(() => {
@@ -79,14 +73,14 @@
 				video.src = `media/${file}`;
 				stage.replaceChildren(video);
 				let refused = "";
-				video.play().catch((e) => {
-					refused = `${e.name}: ${e.message}`;
+				video.play().catch((exception) => {
+					refused = `${exception.name}: ${exception.message}`;
 				});
-				await until(() => video.error || refused || video.currentTime >= PLAYING_S, 8000);
+				await until(() => video.error || refused || video.currentTime >= PLAYING_SECONDS, 8000);
 				const error = video.error ? `MediaError ${video.error.code}: ${video.error.message}` : refused;
 				const result = error ? { verdict: "fails", detail: error } : await evidence(video, file);
 				video.removeAttribute("src");
-				video.load(); // frees the decoder for the next clip
+				video.load();
 				return { file, ...result };
 			}
 

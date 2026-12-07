@@ -79,7 +79,7 @@ func logPlay(home *os.Root, report playReport) error {
 	var line bytes.Buffer
 	encoder := json.NewEncoder(&line)
 	encoder.SetEscapeHTML(false)
-	encoder.Encode(report) // only strings, finite numbers and a bool
+	encoder.Encode(report)
 	logging.Lock()
 	defer logging.Unlock()
 	if makeError := home.MkdirAll(filepath.Dir(playsLog), 0o755); makeError != nil {

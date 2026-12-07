@@ -77,11 +77,14 @@ func TestAMalformedOrOversizedReportIsRefusedAndWritesNothing(t *testing.T) {
 		"part of a Loop":             changed(`"loops":2`, `"loops":1.5`),
 		"no title":                   changed(`"title":"Tom & Jerry · 0:12"`, `"title":""`),
 		"a device it doesn't name":   changed(`"device":"Mac"`, `"device":"Linux"`),
-		"more than 4 KB":             changed(`"title":"Tom & Jerry · 0:12"`, `"title":"`+strings.Repeat("a", 4096)+`"`),
 	} {
-		if status := reportPlay(t, server, report); status < 400 || status >= 500 {
-			t.Errorf("a report with %s answers %d, want it refused", why, status)
+		if got := reportPlay(t, server, report); got != http.StatusBadRequest {
+			t.Errorf("a report with %s answers %d, want %d", why, got, http.StatusBadRequest)
 		}
+	}
+	oversized := changed(`"title":"Tom & Jerry · 0:12"`, `"title":"`+strings.Repeat("a", 4096)+`"`)
+	if got := reportPlay(t, server, oversized); got != http.StatusRequestEntityTooLarge {
+		t.Errorf("a report of more than 4 KB answers %d, want %d", got, http.StatusRequestEntityTooLarge)
 	}
 	if _, failure := os.Stat(filepath.Join(home, "Moments/.moments")); !os.IsNotExist(failure) {
 		t.Errorf("refused reports left .moments behind (%v)", failure)
@@ -116,12 +119,8 @@ func TestAReportThatCantBeWrittenIsLostWithAnError(t *testing.T) {
 
 func reportPlay(t *testing.T, server *httptest.Server, report string) int {
 	t.Helper()
-	response, failure := http.Post(server.URL+"/api/plays", "text/plain;charset=UTF-8", strings.NewReader(report))
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	response.Body.Close()
-	return response.StatusCode
+	statusCode, _ := ask(t, server, http.MethodPost, "/api/plays", report)
+	return statusCode
 }
 
 func checkLog(t *testing.T, home string, want []string) {

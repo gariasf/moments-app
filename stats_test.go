@@ -193,6 +193,16 @@ func TestStatsReadTheLogAgainEachTimeAndAfterARestart(t *testing.T) {
 	}
 }
 
+func TestStatsRefuseAYearThatIsntANumber(t *testing.T) {
+	server := serve(t, emptyLibrary(t))
+
+	for _, query := range []string{"", "?year=", "?year=last"} {
+		if got, _ := ask(t, server, http.MethodGet, "/api/stats"+query, ""); got != http.StatusBadRequest {
+			t.Errorf("GET /api/stats%s: %d, want %d", query, got, http.StatusBadRequest)
+		}
+	}
+}
+
 func TestTheSourceReturnedToHasTheMostPlaysOfMomentsInTheLibrary(t *testing.T) {
 	home := emptyLibrary(t)
 	identity := func(number int) string { return fmt.Sprintf("2025-02-%02dT10:00:00.000000Z", number) }

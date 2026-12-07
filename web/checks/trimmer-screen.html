@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Trimmer's screen check</title>
+		<link rel="icon" href="data:," />
+		<style>
+			iframe {
+				width: 1000px;
+				height: 900px;
+				border: 0;
+			}
+		</style>
+		<script>
+			function post(body) {
+				const engine = new URLSearchParams(location.search).get("engine");
+				return fetch(`/results?engine=${engine}`, { method: "POST", body: JSON.stringify(body) });
+			}
+			addEventListener("error", (event) => post({ error: `the page threw ${event.message}` }));
+			addEventListener("unhandledrejection", (event) => post({ error: `the page threw ${event.reason}` }));
+		</script>
+	</head>
+	<body>
+		<p id="status"></p>
+		<iframe id="app" title="Moments"></iframe>
+		<script type="module">
+			const TRIMMER_KEY = "o";
+			const FAR_END_SECONDS = 1;
+			const SHOWN_LAG_WHILE_PLAYING_SECONDS = 0.5;
+			const parameters = new URLSearchParams(location.search);
+			const engine = parameters.get("engine");
+			const title = `${parameters.get("prefix")}-${engine}`;
+			const sourcePath = parameters.get("source");
+			const folders = sourcePath.split("/");
+			const sourceName = folders.pop().replace(/\.[^.]+$/, "");
+			const frameSeconds = 1 / Number(parameters.get("frameRate"));
+			const status = document.getElementById("status");
+			const app = document.getElementById("app");
+			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+			async function until(found, what, timeoutMs = 20_000) {
+				status.textContent = `Waiting for ${what}`;
+				const deadline = performance.now() + timeoutMs;
+				for (;;) {
+					const value = await found();
+					if (value) return value;
+					if (performance.now() > deadline) throw new Error(`no ${what} in ${timeoutMs} ms`);
+					await sleep(50);
+				}
+			}
+
+			app.src = "/?screen=trimmer";
+			const sources = await until(() => app.contentDocument?.querySelector("section[aria-label=Sources]"), "Source browser");
+			const appWindow = app.contentWindow;
+			const appDocument = app.contentDocument;
+			// Before a Source opens: the Trimmer plays it at once, and no sound may reach the speakers.
+			const play = appWindow.HTMLMediaElement.prototype.play;
+			appWindow.HTMLMediaElement.prototype.play = function () {
+				this.muted = true;
+				return play.call(this);
+			};
+			const sent = [];
+			const appFetch = appWindow.fetch;
+			appWindow.fetch = (url, options) => {
+				if (options?.method === "POST" && String(url) === "/api/saves") sent.push(JSON.parse(options.body));
+				return appFetch(url, options);
+			};
+
+			const buttonWith = (within, matches) => [...within.querySelectorAll("button")].find((button) => matches(button.textContent));
+			const seekBar = () => appDocument.querySelector("[role=slider][aria-label=Seek]");
+			const shownSeconds = () => Number(seekBar().getAttribute("aria-valuenow"));
+			const playing = () => Boolean(appDocument.querySelector("button[aria-label=Pause]"));
+			const edgeShown = (name) =>
+				appDocument.querySelector(`button[aria-label^="${name} at "]`)?.getAttribute("aria-label").match(/ at ([\d:.]+);/)?.[1];
+			const press = (key, shiftKey = false, target = appDocument.body) =>
+				target.dispatchEvent(new appWindow.KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+			const clock = (seconds) => new Date(seconds * 1000).toISOString().slice(14, 22);
+
+			for (const folder of folders) (await until(() => buttonWith(sources, (text) => text === folder), `folder ${folder}`)).click();
+			(await until(() => buttonWith(sources, (text) => text.startsWith(sourceName)), `row of ${sourceName}`)).click();
+			// Not for the clock to move: WebKit can hold on the first frame.
+			await until(() => Number(seekBar()?.getAttribute("aria-valuemax")) > 0 && playing(), "Source open, its duration shown");
+
+			async function pressToMove(key, bySeconds, what, lagSeconds = 0) {
+				const fromSeconds = shownSeconds();
+				press(key);
+				await until(() => Math.abs(shownSeconds() - fromSeconds - bySeconds) <= frameSeconds / 2 + lagSeconds, what);
+			}
+
+			press(" ");
+			await until(() => !playing(), "pause by Space");
+			await until(async () => {
+				const shown = shownSeconds();
+				await sleep(300);
+				return shown > 0 && shownSeconds() === shown;
+			}, "time shown settled once paused");
+			await pressToMove("l", 10, "10 s on by L");
+			await pressToMove("l", 10, "10 s on by a second L");
+			await pressToMove("j", -10, "10 s back by J");
+			await pressToMove("ArrowRight", frameSeconds, "a frame on by → while paused");
+			await pressToMove("ArrowLeft", -frameSeconds, "a frame back by ← while paused");
+			const pausedSeconds = shownSeconds();
+			press("ArrowRight", true);
+			await sleep(300);
+			if (shownSeconds() !== pausedSeconds) throw new Error("⇧→ moved the time with no edge marked");
+			press(" ");
+			await until(() => playing() && shownSeconds() > pausedSeconds + 0.5, "play by Space");
+			await pressToMove("ArrowLeft", -5, "5 s back by ← while playing", SHOWN_LAG_WHILE_PLAYING_SECONDS);
+
+			// The engines mark stretches 20 s apart: the screen saves no stretch a second time.
+			for (let i = 0; engine === "chrome" && i < 2; i++)
+				await pressToMove("l", 10, "10 s on by L while playing", SHOWN_LAG_WHILE_PLAYING_SECONDS);
+			press("i");
+			const firstStart = await until(() => edgeShown("Start"), "start marked by I");
+			await pressToMove("l", 10, "10 s on by L while playing", SHOWN_LAG_WHILE_PLAYING_SECONDS);
+			press("o");
+			const firstEnd = await until(() => edgeShown("End"), "end marked by O");
+
+			const wholeSource = new URLSearchParams({ path: sourcePath, at: 0, to: seekBar().getAttribute("aria-valuemax") });
+			const { keyframes, cleanEnds } = await (await fetch(`/api/source/frames?${wholeSource}`)).json();
+			const markedStart = keyframes.find((time) => clock(time) === firstStart);
+			const markedEnd = cleanEnds.find((time) => clock(time) === firstEnd);
+			if (markedStart === undefined || markedEnd === undefined)
+				throw new Error(`I and O marked ${firstStart}–${firstEnd}, not a keyframe to a clean end`);
+			const startShown = clock(Math.min(...keyframes.filter((time) => time > markedStart)));
+			const endShown = clock(Math.max(...cleanEnds.filter((time) => time <= markedEnd - FAR_END_SECONDS)));
+			press("Tab");
+			await sleep(200);
+			press("ArrowRight");
+			await until(() => edgeShown("Start") === startShown && edgeShown("End") === firstEnd, "start moved to the next keyframe by Tab and →");
+			press("Tab");
+			await sleep(200);
+			press("ArrowLeft", true);
+			await until(
+				() => edgeShown("Start") === startShown && edgeShown("End") === endShown,
+				`end moved about ${FAR_END_SECONDS} s earlier by Tab and ⇧←`,
+			);
+
+			const titleField = appDocument.querySelector("input[aria-label=Title]");
+			const typeTitle = (text) => {
+				Object.getOwnPropertyDescriptor(appWindow.HTMLInputElement.prototype, "value").set.call(titleField, text);
+				titleField.dispatchEvent(new appWindow.Event("input", { bubbles: true }));
+			};
+			titleField.focus();
+			if (appDocument.activeElement !== titleField) throw new Error("the title took no focus");
+			typeTitle(title);
+			if (!press(TRIMMER_KEY, false, titleField)) throw new Error(`the Trimmer took the ${TRIMMER_KEY} pressed in the title field`);
+			await sleep(500);
+			if (edgeShown("Start") !== startShown || edgeShown("End") !== endShown)
+				throw new Error(`a mark moved as ${TRIMMER_KEY} was pressed in the title field`);
+			if (titleField.value !== title) throw new Error(`the title shows ${titleField.value}`);
+			press("Escape", false, titleField);
+			await sleep(200);
+			if (appDocument.activeElement === titleField) throw new Error("Esc in the title did not give the keys back");
+			const sentBeforeEnter = sent.length;
+			press("Enter");
+			await until(() => sent.length > sentBeforeEnter, "Save sent by Enter");
+
+			const madeRow = () =>
+				buttonWith(appDocument.querySelector("table[aria-label='Made from this Source']"), (text) => text === title)?.closest("tr")
+					.textContent ?? "";
+			await until(() => /(Waiting|Saving \d+%)$/.test(madeRow()), "Save on its way in the list");
+			await until(
+				() => {
+					if (/RetryDismiss$/.test(madeRow())) throw new Error(`the Save failed: ${madeRow()}`);
+					return /\d:\d\d$/.test(madeRow());
+				},
+				"Moment made in the list",
+				60_000,
+			);
+			status.textContent = "Done";
+			await post({ results: [{ title, shown: { start: startShown, end: endShown }, sentBeforeEnter, sent }] });
+		</script>
+	</body>
+</html>

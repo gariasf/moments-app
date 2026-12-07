@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,16 +25,11 @@ func TestProbeTellsHowTheTrimmerOpensASource(t *testing.T) {
 	home, _ := newHome(t)
 	h264, aac := []string{"-t", "4", "-c:v", "libx264", "-level", "3.0"}, []string{"-c:a", "aac"}
 	hevc, opus := []string{"-t", "4", "-c:v", "libx265", "-x265-params", "log-level=error"}, []string{"-c:a", "libopus"}
-	// Codec strings as RFC 6381 writes them, from what ffprobe reads of each
-	// clip: HEVC's profile and its compatibility flags, tier and level, then
-	// the constraint flags x265 sets (progressive, frames only); AV1's
-	// profile, level, tier and bit depth; VP9's profile, the level FFmpeg
-	// gives 320x240 at 24 fps, and its bit depth.
 	sources := map[string]struct {
 		args      []string
-		end       float64 // where the Source ends, in its own time
+		end       float64
 		codecs    string
-		frameRate float64 // when the Trimmer plays it
+		frameRate float64
 		cantPlay  string
 	}{
 		"Downloads/Movies/Clip (2024)/Clip.mp4":   {slices.Concat(h264, aac), 4, "avc1.64001e, mp4a.40.2", 24, ""},
@@ -71,8 +67,7 @@ func TestProbeTellsHowTheTrimmerOpensASource(t *testing.T) {
 
 func TestProbeOfALongSourceAnswersAtOnce(t *testing.T) {
 	home, _ := newHome(t)
-	// 10 minutes of AC-3, which FFmpeg takes about half a minute to convert
-	// whole: the probe reads only the start of its stream.
+	// Ten minutes of AC-3: converted whole it takes half a minute, which the probe must not.
 	short, long := filepath.Join(t.TempDir(), "short.mkv"), filepath.Join(home, "Videos/Long.mkv")
 	clip(t, short, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "ac3", "-b:a", "96k", "-ch_layout", "5.1(side)")
 	ffmpeg(t, "-stream_loop", "299", "-i", short, "-c", "copy", long)
@@ -94,7 +89,6 @@ func TestProbeFollowsASourceReplacedInPlace(t *testing.T) {
 		t.Fatalf("probed the codecs %v, want avc1.64001e, mp4a.40.2", got)
 	}
 
-	// Downloaded again, with AC-3 to convert rather than AAC to copy.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +102,6 @@ func TestProbeFollowsASourceReplacedInPlace(t *testing.T) {
 
 func TestStreamIsFragmentedMP4InTheSourcesOwnTime(t *testing.T) {
 	home, _ := newHome(t)
-	// B-frames start the video's decode times before its first frame's time,
-	// and the Matroska Source starts 10 s in, as some remuxes do.
 	sources := map[string][]string{
 		"Downloads/Movies/Late (2024)/Late.mkv": {"-output_ts_offset", "10"},
 		"Downloads/Movies/Clip (2024)/Clip.mp4": nil,
@@ -122,8 +114,6 @@ func TestStreamIsFragmentedMP4InTheSourcesOwnTime(t *testing.T) {
 
 	for name := range sources {
 		file, body := streamOf(t, srv, name, 0)
-		// The header, then fragments of a second at most, 6 or more for 6 s,
-		// and once the stream ends, an index of them.
 		if got := strings.Join(boxTypes(body), " "); !regexp.MustCompile(`^ftyp moov( moof mdat){6,}( mfra)?$`).MatchString(got) {
 			t.Errorf("%s: the stream's boxes are %s, want ftyp, moov, then a moof and an mdat per second", name, got)
 		}
@@ -131,7 +121,6 @@ func TestStreamIsFragmentedMP4InTheSourcesOwnTime(t *testing.T) {
 		if got, want := packetTimes(t, file, "v"), packetTimes(t, src, "V"); !slices.Equal(got, want) {
 			t.Errorf("%s: the stream's video is at %s, want %s", name, brief(got), brief(want))
 		}
-		// Matroska keeps times in milliseconds, and the stream's audio in samples.
 		withinMs := func(a, b float64) bool { return math.Abs(a-b) <= 0.001 }
 		if got, want := packetTimes(t, file, "a"), packetTimes(t, src, "a"); !slices.EqualFunc(got, want, withinMs) {
 			t.Errorf("%s: the stream's audio is at %s, want %s", name, brief(got), brief(want))
@@ -144,8 +133,8 @@ func TestStreamCarriesWhatAMomentWill(t *testing.T) {
 	h264, hevc := []string{"-t", "2", "-c:v", "libx264"}, []string{"-t", "2", "-c:v", "libx265", "-x265-params", "log-level=error"}
 	sources := map[string]struct {
 		args    []string
-		carries string // the stream's streams, as carried describes them
-		copies  bool   // the Source's own audio packets
+		carries string
+		copies  bool
 	}{
 		"Videos/HEVC.mkv":        {slices.Concat(hevc, []string{"-c:a", "aac"}), "hvc1, mp4a mono", true},
 		"Videos/hev1.mp4":        {slices.Concat(hevc, []string{"-profile:v", "main10", "-pix_fmt", "yuv420p10le", "-tag:v", "hev1", "-c:a", "aac"}), "hev1, mp4a mono", true},
@@ -160,7 +149,6 @@ func TestStreamCarriesWhatAMomentWill(t *testing.T) {
 		"Videos/FLAC.mkv":        {slices.Concat(h264, []string{"-c:a", "flac"}), "avc1 8, fLaC mono 16", true},
 		"Videos/Opus.mkv":        {slices.Concat(h264, []string{"-c:a", "libopus"}), "avc1 8, Opus mono", true},
 		"Videos/Silent.mkv":      {slices.Concat(h264, []string{"-an"}), "avc1 8", false},
-		// The default audio track is the second, in 5.1.
 		"Videos/Tracks.mkv": {slices.Concat(h264, []string{"-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:a:0", "aac", "-c:a:1", "ac3",
 			"-ch_layout:a:1", "5.1(side)", "-disposition:a:0", "0", "-disposition:a:1", "default"}), "avc1 8, mp4a 5.1", false},
 	}
@@ -184,8 +172,6 @@ func TestStreamCarriesWhatAMomentWill(t *testing.T) {
 
 func TestStreamCarriesTheAudioTrackChosen(t *testing.T) {
 	home, _ := newHome(t)
-	// Three tracks, the second the default: AAC, which copies, AC-3 5.1, which
-	// converts, and Opus, which copies.
 	clip(t, filepath.Join(home, "Videos/Tracks.mkv"), "-t", "2", "-c:v", "libx264", "-level", "3.0",
 		"-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a",
 		"-c:a:0", "aac", "-metadata:s:a:0", "language=eng", "-disposition:a:0", "0",
@@ -193,18 +179,14 @@ func TestStreamCarriesTheAudioTrackChosen(t *testing.T) {
 		"-c:a:2", "libopus", "-metadata:s:a:2", "language=jpn", "-disposition:a:2", "0")
 	srv := serve(t, home)
 
-	// The tracks to choose from, in order, and the one the Trimmer starts on.
 	want := `[{"channels":1,"codec":"AAC","language":"eng"},{"channels":6,"codec":"AC-3","default":true,"language":"spa"},{"channels":1,"codec":"Opus","language":"jpn"}]`
 	if got, _ := json.Marshal(probeOf(t, srv, "Videos/Tracks.mkv")["audioTracks"]); string(got) != want {
 		t.Errorf("the probe lists the audio tracks as %s, want %s", got, want)
 	}
 
-	// Each track's stream carries that track, copied or converted as a Moment
-	// would, and its type gives the codecs MediaSource needs for it, which can
-	// differ from the probe's.
 	for n, want := range []struct {
-		carries string // as carried describes it
-		copies  bool   // the Source's own audio packets
+		carries string
+		copies  bool
 		codecs  string
 	}{
 		{"avc1 8, mp4a mono", true, "avc1.64001e, mp4a.40.2"},
@@ -251,9 +233,6 @@ func TestStreamCarriesTheVideoNotItsCoverArt(t *testing.T) {
 
 func TestStreamFromATimeHoldsThatTimesFrameAndSound(t *testing.T) {
 	home, _ := newHome(t)
-	// Keyframes every 2 s from each Source's start. The Matroska Source starts
-	// 10 s in, as some remuxes do, and B-frames start the video's decode times
-	// before its first frame's time.
 	sources := map[string]float64{
 		"Downloads/Movies/Late (2024)/Late.mkv": 10,
 		"Downloads/Movies/Clip (2024)/Clip.mp4": 0,
@@ -267,14 +246,11 @@ func TestStreamFromATimeHoldsThatTimesFrameAndSound(t *testing.T) {
 	for name, start := range sources {
 		from := start + 5.5
 		file, _ := streamOf(t, srv, name, from)
-		// From the keyframe at 4 s, a second or more before from, in the
-		// Source's own time.
 		src := packetTimes(t, filepath.Join(home, name), "V")
 		want := src[slices.IndexFunc(src, func(pts float64) bool { return pts >= start+4 }):]
 		if got := packetTimes(t, file, "v"); !slices.Equal(got, want) {
 			t.Errorf("%s from %v s: the stream's video is at %s, want %s", name, from, brief(got), brief(want))
 		}
-		// WebKit plays a time only once every track has started there (#11).
 		if got := packetTimes(t, file, "a"); len(got) == 0 || got[0] > from-1 {
 			t.Errorf("%s from %v s: the stream's audio is at %s, want it to start a second or more before", name, from, brief(got))
 		}
@@ -283,8 +259,7 @@ func TestStreamFromATimeHoldsThatTimesFrameAndSound(t *testing.T) {
 
 func TestClosingTheStreamStopsItsFFmpeg(t *testing.T) {
 	home, _ := newHome(t)
-	// Over 60 MB, more than the pipe and the sockets between FFmpeg and the
-	// page hold, so FFmpeg is still writing when the request closes.
+	// Over 60 MB, more than the pipe and the sockets hold, so FFmpeg is still writing when the request closes.
 	short, long := filepath.Join(t.TempDir(), "short.mkv"), filepath.Join(home, "Videos/Long.mkv")
 	clip(t, short, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "1", "-c:a", "aac")
 	ffmpeg(t, "-stream_loop", "199", "-i", short, "-c", "copy", long)
@@ -308,16 +283,41 @@ func TestClosingTheStreamStopsItsFFmpeg(t *testing.T) {
 	}
 }
 
+func TestAStreamThatFailsBeforeItsFirstByteAnswers500(t *testing.T) {
+	home, _ := newHome(t)
+	pcm := filepath.Join(t.TempDir(), "pcm.mkv")
+	clip(t, pcm, "-t", "1", "-c:v", "libx264", "-c:a", "pcm_s16le")
+	content, failure := os.ReadFile(pcm)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	unknownAudio := bytes.Replace(content, []byte("A_PCM/INT/LIT"), []byte("A_PCM/INT/XYZ"), 1)
+	if failure := os.WriteFile(filepath.Join(home, "Videos/Unknown audio.mkv"), unknownAudio, 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	server := serve(t, home)
+
+	response, failure := http.Get(server.URL + "/api/source/stream?" + url.Values{"path": {"Videos/Unknown audio.mkv"}}.Encode())
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer response.Body.Close()
+	body, failure := io.ReadAll(response.Body)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if response.StatusCode != http.StatusInternalServerError || len(bytes.TrimSpace(body)) == 0 {
+		t.Errorf("streaming a Source whose audio FFmpeg can't decode: %s %q, want 500 with the failure", response.Status, body)
+	}
+}
+
 func TestThumbnailIsTheKeyframeAtOrBeforeTheTime(t *testing.T) {
 	home, _ := newHome(t)
-	// Keyframes every 2 s from each Source's start, and B-frames, which put a
-	// keyframe's decode time before its own. The Matroska Source starts 10 s
-	// in, as some remuxes do, and the HDR10 one is tone-mapped.
 	every2s := []string{"-t", "8", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0"}
 	h264 := slices.Concat(every2s, []string{"-c:v", "libx264", "-bf", "2"})
 	sources := map[string]struct {
 		args  []string
-		start float64 // where its time starts
+		start float64
 		hdr   bool
 	}{
 		"Downloads/Movies/Clip (2024)/Clip.mkv": {h264, 0, false},
@@ -335,8 +335,6 @@ func TestThumbnailIsTheKeyframeAtOrBeforeTheTime(t *testing.T) {
 	for name, s := range sources {
 		src := filepath.Join(home, name)
 		keyframes := keyframeTimes(t, src)
-		// Its first frame, just before and just after the keyframe at 4 s,
-		// between keyframes, and past its end.
 		for _, at := range []float64{s.start, s.start + 3.95, s.start + 4.05, s.start + 5.5, s.start + 9} {
 			want := keyframes[0]
 			for _, k := range keyframes {
@@ -348,9 +346,6 @@ func TestThumbnailIsTheKeyframeAtOrBeforeTheTime(t *testing.T) {
 			if got != want {
 				t.Errorf("%s at %v s: the thumbnail shows the frame at %v s, want the keyframe at %v s", name, at, got, want)
 			}
-			// SDR shows as it is, but for JPEG's loss: a difference of 5 or so.
-			// Tone-mapped, HDR10 is far from its frame as decoded: about 3,000,
-			// where untouched it's about 200.
 			if tonemapped := difference > 1000; tonemapped != s.hdr {
 				t.Errorf("%s at %v s: the thumbnail differs from its frame by %v, want it tone-mapped: %v", name, at, difference, s.hdr)
 			}
@@ -364,16 +359,13 @@ func TestThumbnailComesFromTheCache(t *testing.T) {
 	srv := serve(t, home)
 	first := thumbnailOf(t, srv, "Videos/Clip.mkv", 2.5)
 
-	// With no FFmpeg to run, only the cache can answer.
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", "")
 	if again := thumbnailOf(t, srv, "Videos/Clip.mkv", 2.5); !bytes.Equal(again, first) {
 		t.Error("the thumbnail asked for again isn't the one made first")
 	}
 
-	// The cache, deleted, is made again as it's asked for. It's in app data,
-	// which serve puts next to Home.
-	if err := os.RemoveAll(filepath.Join(home, "../data/cache")); err != nil {
+	if err := os.RemoveAll(filepath.Join(appData(home), "cache")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", path)
@@ -388,18 +380,11 @@ func TestThumbnailComesFromTheCache(t *testing.T) {
 
 func TestFramesAroundATimeAreWhereAMomentCanStartAndEnd(t *testing.T) {
 	home, _ := newHome(t)
-	// Keyframes 10 s apart, as most Sources in Home have them, in a Matroska
-	// Source that starts 10 s in, as some remuxes do; B-frames, which show out
-	// of their decode order; x265's open GOP, whose keyframes have leading
-	// frames, decoded after them but shown before; no B-frames; video that
-	// starts 3 s after the audio; an MP4 cut mid-GOP by a stream copy, whose
-	// edit list keeps its first keyframe from showing; and VP9 and H.264 4:2:2
-	// with B-frames, which a Moment converts.
 	sources := map[string]struct {
 		args       []string
-		cut        float64 // where the copy starts, for a Source cut from another
-		start      float64 // where its video's time starts
-		everyFrame bool    // a clean end
+		cut        float64
+		start      float64
+		everyFrame bool
 	}{
 		"Downloads/Movies/Late (2024)/Late.mkv":   {args: []string{"-t", "25", "-c:v", "libx264", "-g", "240", "-keyint_min", "240", "-sc_threshold", "0", "-output_ts_offset", "10"}, start: 10},
 		"Downloads/Movies/Clip (2024)/Clip.mp4":   {args: []string{"-t", "8", "-c:v", "libx264", "-bf", "3", "-g", "48"}},
@@ -431,15 +416,9 @@ func TestFramesAroundATimeAreWhereAMomentCanStartAndEnd(t *testing.T) {
 		if s.everyFrame {
 			ends = packetTimes(t, src, "V")
 		}
-		// Before its start, its first frame, before its first keyframe that
-		// shows (in the cut), just before a keyframe (on x265's leading frames),
-		// on one, between keyframes, and past its end; through there, and
-		// through 2 s and 12 s past it, spans like those nudges ask for
-		// (web/src/marks.ts).
 		for _, at := range []float64{s.start - 5, s.start, s.start + 1.2, s.start + 3.9, s.start + 4, s.start + 5.5, s.start + 9.95, s.start + 15, s.start + 30} {
 			for _, to := range []float64{at, at + 2, at + 12} {
 				got := framesOf(t, srv, name, at, to)
-				// From the keyframe at or before at, or else the first, through to.
 				from := keyframes[0]
 				for _, k := range keyframes {
 					if k <= at {
@@ -456,8 +435,80 @@ func TestFramesAroundATimeAreWhereAMomentCanStartAndEnd(t *testing.T) {
 	}
 }
 
-// probeOf asks the server how the Trimmer opens the Source at path, and
-// returns its JSON.
+func TestFramesInPacketsStartAtTheKeyframeBeforeAndEndCleanly(t *testing.T) {
+	packets := strings.Join([]string{
+		"9.750000,9.500000,___",
+		"10.000000,9.750000,K__",
+		"10.750000,10.000000,___",
+		"10.250000,10.250000,___",
+		"10.500000,10.500000,___",
+		"11.500000,10.750000,___",
+		"11.000000,11.000000,___",
+		"11.250000,11.250000,___",
+		"11.750000,11.500000,K__",
+		"12.000000,11.750000,___",
+	}, "\n")
+	cases := []struct {
+		at, to float64
+		copied bool
+		want   frames
+	}{
+		{10.625, 11.875, true, frames{Keyframes: []float64{10, 11.75}, CleanEnds: []float64{10, 10.75, 11.5, 11.75}, decodeStop: 11.625, frameEnd: 12}},
+		{10.625, 11.875, false, frames{Keyframes: []float64{10, 11.75}, CleanEnds: []float64{10, 10.25, 10.5, 10.75, 11, 11.25, 11.5, 11.75}, decodeStop: math.Inf(1), frameEnd: 12}},
+		{11.8, 11.8, true, frames{Keyframes: []float64{11.75}, CleanEnds: []float64{11.75}, decodeStop: 11.625, frameEnd: 12}},
+	}
+	for _, each := range cases {
+		got, failure := framesIn(packets, each.at, each.to, each.copied)
+		if failure != nil || !reflect.DeepEqual(got, each.want) {
+			t.Errorf("from %v s through %v s, copied %v: %+v, %v, want %+v", each.at, each.to, each.copied, got, failure, each.want)
+		}
+	}
+}
+
+func TestSourceRoutesRefuseBadTimesTracksAndSources(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "1", "-c:v", "libx264", "-c:a", "aac")
+	clip(t, filepath.Join(home, "Videos/Song.mp4"), "-t", "1", "-vn", "-c:a", "aac")
+	server := serve(t, home)
+
+	refusals := map[string]int{
+		"stream?path=Videos/Clip.mkv&audio=second": http.StatusBadRequest,
+		"stream?path=Videos/Clip.mkv&audio=-1":     http.StatusBadRequest,
+		"stream?path=Videos/Clip.mkv&audio=1":      http.StatusBadRequest,
+		"stream?path=Videos/Song.mp4":              http.StatusUnprocessableEntity,
+		"thumbnail?path=Videos/Missing.mkv":        http.StatusNotFound,
+		"frames?path=Videos/Missing.mkv":           http.StatusNotFound,
+	}
+	for _, notSeconds := range []string{"soon", "NaN", "Inf"} {
+		for _, timeQuery := range []string{"stream?from=", "thumbnail?at=", "frames?at=", "frames?to="} {
+			refusals[timeQuery+notSeconds+"&path=Videos/Clip.mkv"] = http.StatusBadRequest
+		}
+	}
+	for query, want := range refusals {
+		if got, _ := ask(t, server, http.MethodGet, "/api/source/"+query, ""); got != want {
+			t.Errorf("GET /api/source/%s: %d, want %d", query, got, want)
+		}
+	}
+}
+
+func TestAMomentCopiesVideoThatPlaysUntouchedAndEncodesTheRestOnTheGPU(t *testing.T) {
+	for name, row := range map[string]struct {
+		stream probedStream
+		want   []string
+	}{
+		"H.264 High 4:2:2": {probedStream{Codec: "h264", Profile: "High 4:2:2"}, []string{"-vf", "format=p010le,hwupload", "-c:v", "hevc_vaapi",
+			"-low_power", "1", "-rc_mode", "CQP", "-qp", "22", "-profile:v", "main10", "-tag:v", "hvc1", "-fps_mode", "passthrough"}},
+		"H.264 High":                    {probedStream{Codec: "h264", Profile: "High"}, []string{"-c:v", "copy"}},
+		"HEVC with an hvcC of 24 bytes": {probedStream{Codec: "hevc", Profile: "Main", Tag: "hvc1", ExtradataBytes: 24}, []string{"-c:v", "copy", "-tag:v", "hvc1"}},
+		"hev1 HEVC with an hvcC of 23 bytes, no parameter sets": {probedStream{Codec: "hevc", Profile: "Main", Tag: "hev1", ExtradataBytes: 23},
+			[]string{"-c:v", "copy", "-tag:v", "hvc1", "-bsf:v", "hevc_mp4toannexb"}},
+	} {
+		if got := momentVideo(row.stream); !slices.Equal(got, row.want) {
+			t.Errorf("%s: a Moment's video options are %q, want %q", name, got, row.want)
+		}
+	}
+}
+
 func probeOf(t *testing.T, srv *httptest.Server, path string) (p map[string]any) {
 	t.Helper()
 	if err := json.Unmarshal([]byte(get(t, srv.URL+"/api/source?"+url.Values{"path": {path}}.Encode(), "application/json")), &p); err != nil {
@@ -466,8 +517,6 @@ func probeOf(t *testing.T, srv *httptest.Server, path string) (p map[string]any)
 	return p
 }
 
-// streamOf fetches the server's stream of the Source at path from the time
-// from into a file, and returns the file and what's in it.
 func streamOf(t *testing.T, srv *httptest.Server, path string, from float64) (string, []byte) {
 	t.Helper()
 	body := []byte(get(t, srv.URL+"/api/source/stream?"+url.Values{"path": {path}, "from": {fmt.Sprint(from)}}.Encode(), "video/mp4"))
@@ -478,15 +527,11 @@ func streamOf(t *testing.T, srv *httptest.Server, path string, from float64) (st
 	return file, body
 }
 
-// thumbnailOf fetches the server's thumbnail of the Source at path for the
-// time at.
 func thumbnailOf(t *testing.T, srv *httptest.Server, path string, at float64) []byte {
 	t.Helper()
 	return []byte(get(t, srv.URL+"/api/source/thumbnail?"+url.Values{"path": {path}, "at": {fmt.Sprint(at)}}.Encode(), "image/jpeg"))
 }
 
-// framesOf asks the server for the keyframes and clean ends of the Source at
-// path from the time at through to, leaving to out when it's at.
 func framesOf(t *testing.T, srv *httptest.Server, path string, at, to float64) (f struct{ Keyframes, CleanEnds []float64 }) {
 	t.Helper()
 	q := url.Values{"path": {path}, "at": {fmt.Sprint(at)}}
@@ -499,17 +544,12 @@ func framesOf(t *testing.T, srv *httptest.Server, path string, at, to float64) (
 	return f
 }
 
-// shownFrame finds the frame of the video in file that image shows, the one
-// it differs least from, and returns that frame's time and the difference,
-// as psnr's mean squared error.
 func shownFrame(t *testing.T, image []byte, file string) (time, difference float64) {
 	t.Helper()
 	still := filepath.Join(t.TempDir(), "image")
 	if err := os.WriteFile(still, image, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// psnr compares each of the video's frames, in order, with the image, and
-	// writes a line for each: "n:1 mse_avg:4.41 …".
 	out, err := exec.Command("ffmpeg", "-v", "error", "-i", file, "-loop", "1", "-i", still,
 		"-lavfi", "[0:V:0][1:v]psnr=stats_file=-:shortest=1", "-f", "null", "-").Output()
 	if err != nil {
@@ -531,9 +571,6 @@ func shownFrame(t *testing.T, image []byte, file string) (time, difference float
 	return shownTimes(t, file)[best], least
 }
 
-// keyframeTimes reads the presentation times of the keyframes in file's
-// first video that isn't cover art, in order, but for those an edit list
-// keeps from showing, which ffprobe flags D.
 func keyframeTimes(t *testing.T, file string) []float64 {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "V:0",
@@ -557,15 +594,11 @@ func keyframeTimes(t *testing.T, file string) []float64 {
 	return times
 }
 
-// cleanEnds reads the times of the frames a copy of file's first video that
-// isn't cover art, from its start, can end on, in order: the frames shown
-// last where every frame decoded so far shows before every frame still to
-// come (#10).
 func cleanEnds(t *testing.T, file string) []float64 {
 	t.Helper()
 	decoded := decodedTimes(t, file, "V")
 	var ends []float64
-	shown := math.Inf(-1) // the last frame shown of those decoded so far
+	shown := math.Inf(-1)
 	for i, pts := range decoded {
 		shown = max(shown, pts)
 		if i == len(decoded)-1 || shown < slices.Min(decoded[i+1:]) {
@@ -575,9 +608,6 @@ func cleanEnds(t *testing.T, file string) []float64 {
 	return ends
 }
 
-// leadingFrames counts the frames of file's first video that isn't cover art
-// that are decoded right after a keyframe but shown before it, as in x265's
-// open GOP.
 func leadingFrames(t *testing.T, file string) (n int) {
 	t.Helper()
 	decoded := decodedTimes(t, file, "V")
@@ -592,13 +622,10 @@ func leadingFrames(t *testing.T, file string) (n int) {
 	return n
 }
 
-// between keeps the times from from through to.
 func between(times []float64, from, to float64) []float64 {
 	return slices.DeleteFunc(slices.Clone(times), func(time float64) bool { return time < from || time > to })
 }
 
-// opened reports whether a process, such as an FFmpeg streaming it, has file
-// open.
 func opened(file string) bool {
 	fds, _ := filepath.Glob("/proc/[0-9]*/fd/*")
 	for _, fd := range fds {
@@ -609,8 +636,6 @@ func opened(file string) bool {
 	return false
 }
 
-// ffmpeg runs FFmpeg with args, in the folder of the file it writes last,
-// which it makes.
 func ffmpeg(t *testing.T, args ...string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(args[len(args)-1]), 0o755); err != nil {
@@ -621,18 +646,12 @@ func ffmpeg(t *testing.T, args ...string) {
 	}
 }
 
-// clip makes a video at path from a 24 fps test pattern and a tone. args,
-// between the inputs and the file, give its length and codecs.
 func clip(t *testing.T, path string, args ...string) {
 	t.Helper()
 	ffmpeg(t, slices.Concat([]string{"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
 		"-f", "lavfi", "-i", "sine=sample_rate=48000"}, args, []string{path})...)
 }
 
-// artFirst moves the udta box of the MP4 file, which holds its cover art, from
-// after its tracks to before them, as some taggers write it. FFmpeg then lists
-// the art before the video. The boxes all stay inside the moov, so the file's
-// offsets still point at its media.
 func artFirst(t *testing.T, file string) {
 	t.Helper()
 	b, err := os.ReadFile(file)
@@ -658,7 +677,6 @@ func artFirst(t *testing.T, file string) {
 	}
 }
 
-// boxTypes lists the types of the boxes in b, a run of MP4 boxes.
 func boxTypes(b []byte) []string {
 	var types []string
 	for _, box := range mp4Boxes(b) {
@@ -667,7 +685,6 @@ func boxTypes(b []byte) []string {
 	return types
 }
 
-// codecNames lists the codecs of the streams in file, in order, with ffprobe.
 func codecNames(t *testing.T, file string) string {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file).Output()
@@ -677,9 +694,6 @@ func codecNames(t *testing.T, file string) string {
 	return strings.Join(strings.Fields(string(out)), " ")
 }
 
-// carried describes the streams in file as ffprobe reads them, in order: each
-// one's sample entry, an audio stream's channel layout, and the bit depth when
-// ffprobe tells it, such as "avc1 8, mp4a 5.1".
 func carried(t *testing.T, file string) string {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_tag_string,channel_layout,bits_per_raw_sample", "-of", "csv=p=0", file).Output()
@@ -693,8 +707,6 @@ func carried(t *testing.T, file string) string {
 	return strings.Join(streams, ", ")
 }
 
-// audioHash hashes the packets of the audio track track in file, counted from
-// 0, as they are.
 func audioHash(t *testing.T, file string, track int) string {
 	t.Helper()
 	out, err := exec.Command("ffmpeg", "-v", "error", "-i", file, "-map", fmt.Sprint("0:a:", track), "-c", "copy", "-f", "streamhash", "-hash", "md5", "-").Output()
@@ -704,9 +716,6 @@ func audioHash(t *testing.T, file string, track int) string {
 	return strings.TrimSpace(string(out))
 }
 
-// packetTimes reads the presentation times of the packets in file's first
-// stream of the type ffprobe's spec selects ("v", "V" for video that isn't
-// cover art, "a"), in order.
 func packetTimes(t *testing.T, file, spec string) []float64 {
 	t.Helper()
 	times := decodedTimes(t, file, spec)
@@ -714,9 +723,6 @@ func packetTimes(t *testing.T, file, spec string) []float64 {
 	return times
 }
 
-// decodedTimes reads the presentation times of the packets in file's first
-// stream of the type ffprobe's spec selects, in decode order, as ffprobe
-// lists them.
 func decodedTimes(t *testing.T, file, spec string) []float64 {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", spec+":0",
@@ -726,7 +732,7 @@ func decodedTimes(t *testing.T, file, spec string) []float64 {
 	}
 	var times []float64
 	for line := range strings.FieldsSeq(string(out)) {
-		pts, _, _ := strings.Cut(line, ",") // side data adds fields
+		pts, _, _ := strings.Cut(line, ",")
 		time, err := strconv.ParseFloat(pts, 64)
 		if err != nil {
 			t.Fatalf("ffprobe %s: %v", file, err)
@@ -736,7 +742,6 @@ func decodedTimes(t *testing.T, file, spec string) []float64 {
 	return times
 }
 
-// brief describes times by their count, first and last.
 func brief(times []float64) string {
 	if len(times) == 0 {
 		return "nothing"

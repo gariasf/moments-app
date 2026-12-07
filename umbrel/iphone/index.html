@@ -54,11 +54,11 @@
 		<pre id="report"></pre>
 		<video muted playsinline preload="auto"></video>
 		<script type="module">
-			const PLAYING_S = 0.5;
-			const COLOURS = 16; // in a testsrc2 frame; a flat or empty one has 1
-			const FPS = 30;
+			const PLAYING_SECONDS = 0.5;
+			const COLOURS = 16;
+			const FRAMES_PER_SECOND = 30;
 			const LOOPS = 3;
-			const SEEK_S = 0.617;
+			const SEEK_SECONDS = 0.617;
 			const RUN = Math.random().toString(36).slice(2, 6);
 			const status = document.getElementById("status");
 			const start = document.getElementById("start");
@@ -112,7 +112,6 @@
 				return seen.size;
 			}
 
-			// The frame number in the 8 bars across the top of every test Moment.
 			function frameNumber() {
 				const pixels = draw();
 				const row = 5 * canvas.width * 4;
@@ -135,11 +134,11 @@
 
 			async function decodes(test) {
 				const refused = load(test);
-				await until(() => video.error || refused() || video.currentTime >= PLAYING_S, 8000);
+				await until(() => video.error || refused() || video.currentTime >= PLAYING_SECONDS, 8000);
 				if (video.error) return { verdict: "fails", detail: `MediaError ${video.error.code}: ${video.error.message}` };
 				if (refused()) return { verdict: "fails", detail: refused() };
 				const clock = `clock ${video.currentTime.toFixed(2)} s`;
-				if (video.currentTime < PLAYING_S) return { verdict: "fails", detail: `${clock}, stalled` };
+				if (video.currentTime < PLAYING_SECONDS) return { verdict: "fails", detail: `${clock}, stalled` };
 				if (test.file.endsWith(".mp4")) {
 					let count = 0;
 					await until(() => (count = colours()) >= COLOURS, 1000);
@@ -204,10 +203,10 @@
 				await until(() => video.error || refused() || video.currentTime > 0.1, 5000);
 				video.pause();
 				const seeked = new Promise((resolve) => video.addEventListener("seeked", resolve, { once: true }));
-				video.currentTime = SEEK_S;
+				video.currentTime = SEEK_SECONDS;
 				await Promise.race([seeked, sleep(5000)]);
 				await eachFrame(() => true, 500);
-				say(`seek to ${SEEK_S} s in ${test.label}: frame ${frameNumber()}, want ${Math.floor(SEEK_S * FPS)}`);
+				say(`seek to ${SEEK_SECONDS} s in ${test.label}: frame ${frameNumber()}, want ${Math.floor(SEEK_SECONDS * FRAMES_PER_SECOND)}`);
 			}
 
 			// Nothing awaits before the first play(), so the tap that starts the run lets the video play.

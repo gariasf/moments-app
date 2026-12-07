@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,12 +15,22 @@ import (
 	"time"
 )
 
-// newHome makes a Home laid out like the real one behind the container's
-// mounts, with Jellyfin's folders and MeTube's under Downloads, and a folder
-// next to it that's outside Home.
 func newHome(t *testing.T) (home, outside string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir, makeError := os.MkdirTemp("", "moments-test-")
+	if makeError != nil {
+		t.Fatal(makeError)
+	}
+	// The server's workers never stop, so one can still be writing here while the folder is removed.
+	t.Cleanup(func() {
+		removeError := os.RemoveAll(dir)
+		for wait := time.Now().Add(time.Minute); removeError != nil && time.Now().Before(wait); removeError = os.RemoveAll(dir) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if removeError != nil {
+			t.Error(removeError)
+		}
+	})
 	home, outside = filepath.Join(dir, "home"), filepath.Join(dir, "outside")
 	for name, size := range map[string]int{
 		"home/Downloads/Movies/Tears of Steel (2012)/Tears.of.Steel.2012.1080p.BluRay.x264.mkv":   2012,
@@ -47,7 +56,6 @@ func newHome(t *testing.T) (home, outside string) {
 			t.Fatal(err)
 		}
 	}
-	// Links out of Home: a relative one and an absolute one.
 	for link, target := range map[string]string{
 		"home/Downloads/Movies/Escape": "../../../outside",
 		"home/Downloads/Outside":       outside,
@@ -59,7 +67,6 @@ func newHome(t *testing.T) (home, outside string) {
 	return home, outside
 }
 
-// sources asks the server for the Sources the page would see, and returns its JSON.
 func sources(t *testing.T, srv *httptest.Server, query url.Values) string {
 	t.Helper()
 	return strings.TrimSpace(get(t, srv.URL+"/api/sources?"+query.Encode(), "application/json"))
@@ -95,12 +102,12 @@ func TestSearchFindsVideosByFileOrFolderNameIgnoringCase(t *testing.T) {
 		`"path":"Downloads/TV Shows/Pioneer One/Season 2/Pioneer.One.S02E07.2160p.WEB-DL.mkv","size":207,"sourceName":"Pioneer One S02E07"}`
 	bunny := `{"name":"Big Buck Bunny [aqz-KE-bpKQ].webm","path":"Downloads/metube/Big Buck Bunny [aqz-KE-bpKQ].webm","size":60,"sourceName":"Big Buck Bunny [aqz-KE-bpKQ]","deletable":true}`
 	for q, videos := range map[string]string{
-		"TEARS of steel": tears,                 // every word, across the dots
-		"tv shows":       pioneer,               // a folder's name
-		"s02e07":         pioneer,               // a file's name
-		"bunny":          bunny,                 // not the one in MeTube's dot-folder
-		"MKV":            tears + "," + pioneer, // not the dotfile
-		"sintel":         "",                    // only outside Home, through a link
+		"TEARS of steel": tears,
+		"tv shows":       pioneer,
+		"s02e07":         pioneer,
+		"bunny":          bunny,
+		"MKV":            tears + "," + pioneer,
+		"sintel":         "",
 	} {
 		want := `{"folders":[],"videos":[` + videos + `]}`
 		if got := sources(t, srv, url.Values{"q": {q}}); got != want {
@@ -110,34 +117,27 @@ func TestSearchFindsVideosByFileOrFolderNameIgnoringCase(t *testing.T) {
 }
 
 func TestNamesSourcesFromTheirFolders(t *testing.T) {
-	// Paths shaped like the Sources in Home, each with the name the Trimmer shows.
 	names := map[string]string{
-		// A movie folder's one video takes its name, up to the year.
-		"Downloads/Movies/Sintel (2010)/Sintel.2010.2160p.4K.BluRay.x265.10bit.AAC5.1.mkv":         "Sintel (2010)",
-		"Downloads/Movies/Tears of Steel (2012) [1080p]/Tears.of.Steel.2012.1080p.BluRay.x264.mp4": "Tears of Steel (2012)",
-		// Two cuts in one folder, and folders without a year, such as extras' or
-		// a media server's copies, keep their file names.
-		"Downloads/Movies/Spring (2019)/Spring.2019.Theatrical.1080p.mkv":                  "Spring.2019.Theatrical.1080p",
-		"Downloads/Movies/Spring (2019)/Spring.2019.Extended.1080p.mkv":                    "Spring.2019.Extended.1080p",
-		"Downloads/Movies/Tears of Steel (2012) [1080p]/Featurettes/Behind the Scenes.mkv": "Behind the Scenes",
-		"Downloads/Movies/Sintel (2010)/Plex Versions/Optimized for TV/Sintel (2010).mp4":  "Sintel (2010)",
-		// A release's sample doesn't count, and keeps its file name.
-		"Downloads/Movies/Elephants Dream (2006)/Elephants.Dream.2006.1080p.BluRay.x264.mkv":         "Elephants Dream (2006)",
-		"Downloads/Movies/Elephants Dream (2006)/sample-Elephants.Dream.2006.1080p.BluRay.x264.mkv":  "sample-Elephants.Dream.2006.1080p.BluRay.x264",
-		"Downloads/Movies/Cosmos Laundromat (2015)/Cosmos.Laundromat.2015.1080p.WEB.x264.mkv":        "Cosmos Laundromat (2015)",
-		"Downloads/Movies/Cosmos Laundromat (2015)/Cosmos.Laundromat.2015.1080p.WEB.x264.Sample.mkv": "Cosmos.Laundromat.2015.1080p.WEB.x264.Sample",
-		"Downloads/Movies/Sintel (2010)/Sample/sintel.2010.2160p.bluray.x265.sample.mkv":             "sintel.2010.2160p.bluray.x265.sample",
-		"Downloads/Movies/Sample Size (2016)/Sample.Size.2016.1080p.WEB.mkv":                         "Sample Size (2016)",
-		// In a season folder, the show and the episode code.
-		"Downloads/TV Shows/Pioneer One/Season 1/Pioneer.One.S01E01.Earthfall.1080p.WEB-DL.DDP5.1.H.264.mkv": "Pioneer One S01E01",
-		"Downloads/TV Shows/Pioneer One/Season 1/Pioneer One - S01 E02 - Lights (1080p - WEB-DL).mp4":        "Pioneer One S01E02",
-		"Downloads/TV Shows/Pioneer One/S02/S02E01.mkv":                                                      "Pioneer One S02E01",
-		"Downloads/TV Shows/Pioneer One/S02/Pioneer.One.S02E02E03.720p.mp4":                                  "Pioneer One S02E02E03",
-		"Downloads/TV Shows/Pioneer One/S02/Pioneer_One_s02e04_Signals.mkv":                                  "Pioneer One S02E04",
-		"Downloads/TV Shows/Pioneer One/S02/Pioneer.One.s2e5.mkv":                                            "Pioneer One S02E05",
-		"Downloads/TV Shows/Pioneer One/Season 1/Behind Pioneer One.mkv":                                     "Behind Pioneer One",
-		"Downloads/TV Shows/Pioneer One/Season 1/Op-Ed Interview.mkv":                                        "Op-Ed Interview",
-		// An episode numbered alone takes its season from the folder.
+		"Downloads/Movies/Sintel (2010)/Sintel.2010.2160p.4K.BluRay.x265.10bit.AAC5.1.mkv":                         "Sintel (2010)",
+		"Downloads/Movies/Tears of Steel (2012) [1080p]/Tears.of.Steel.2012.1080p.BluRay.x264.mp4":                 "Tears of Steel (2012)",
+		"Downloads/Movies/Spring (2019)/Spring.2019.Theatrical.1080p.mkv":                                          "Spring.2019.Theatrical.1080p",
+		"Downloads/Movies/Spring (2019)/Spring.2019.Extended.1080p.mkv":                                            "Spring.2019.Extended.1080p",
+		"Downloads/Movies/Tears of Steel (2012) [1080p]/Featurettes/Behind the Scenes.mkv":                         "Behind the Scenes",
+		"Downloads/Movies/Sintel (2010)/Plex Versions/Optimized for TV/Sintel (2010).mp4":                          "Sintel (2010)",
+		"Downloads/Movies/Elephants Dream (2006)/Elephants.Dream.2006.1080p.BluRay.x264.mkv":                       "Elephants Dream (2006)",
+		"Downloads/Movies/Elephants Dream (2006)/sample-Elephants.Dream.2006.1080p.BluRay.x264.mkv":                "sample-Elephants.Dream.2006.1080p.BluRay.x264",
+		"Downloads/Movies/Cosmos Laundromat (2015)/Cosmos.Laundromat.2015.1080p.WEB.x264.mkv":                      "Cosmos Laundromat (2015)",
+		"Downloads/Movies/Cosmos Laundromat (2015)/Cosmos.Laundromat.2015.1080p.WEB.x264.Sample.mkv":               "Cosmos.Laundromat.2015.1080p.WEB.x264.Sample",
+		"Downloads/Movies/Sintel (2010)/Sample/sintel.2010.2160p.bluray.x265.sample.mkv":                           "sintel.2010.2160p.bluray.x265.sample",
+		"Downloads/Movies/Sample Size (2016)/Sample.Size.2016.1080p.WEB.mkv":                                       "Sample Size (2016)",
+		"Downloads/TV Shows/Pioneer One/Season 1/Pioneer.One.S01E01.Earthfall.1080p.WEB-DL.DDP5.1.H.264.mkv":       "Pioneer One S01E01",
+		"Downloads/TV Shows/Pioneer One/Season 1/Pioneer One - S01 E02 - Lights (1080p - WEB-DL).mp4":              "Pioneer One S01E02",
+		"Downloads/TV Shows/Pioneer One/S02/S02E01.mkv":                                                            "Pioneer One S02E01",
+		"Downloads/TV Shows/Pioneer One/S02/Pioneer.One.S02E02E03.720p.mp4":                                        "Pioneer One S02E02E03",
+		"Downloads/TV Shows/Pioneer One/S02/Pioneer_One_s02e04_Signals.mkv":                                        "Pioneer One S02E04",
+		"Downloads/TV Shows/Pioneer One/S02/Pioneer.One.s2e5.mkv":                                                  "Pioneer One S02E05",
+		"Downloads/TV Shows/Pioneer One/Season 1/Behind Pioneer One.mkv":                                           "Behind Pioneer One",
+		"Downloads/TV Shows/Pioneer One/Season 1/Op-Ed Interview.mkv":                                              "Op-Ed Interview",
 		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta 1080p BD HEVC Ep 01 [Encoder].mkv":                "Hoshi no Uta S01E01",
 		"Downloads/TV Shows/Hoshi no Uta/S01/Hoshi_no_Uta_Ep02_Moonlight_[1080p,BluRay,x264,flac].mkv":             "Hoshi no Uta S01E02",
 		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs]Hoshi.no.Uta.EP3(BD.1080p.AAC)[5E6F7A8B].mkv":                   "Hoshi no Uta S01E03",
@@ -145,15 +145,12 @@ func TestNamesSourcesFromTheirFolders(t *testing.T) {
 		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta 1080p BD HEVC Ep 11.5 [Encoder].mkv":              "Hoshi no Uta S01E11.5",
 		"Downloads/TV Shows/Hoshi no Uta/Season 2/Hoshi no Uta - Ep 1.mkv":                                         "Hoshi no Uta S02E01",
 		"Downloads/TV Shows/Hoshi no Uta/Season 2/Hoshi.no.Uta.Ep.02.2019.1080p.WEB.mkv":                           "Hoshi no Uta S02E02",
-		// The creditless openings and endings anime releases add, and a season's
-		// bonus folder, which isn't a season folder.
-		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta 1080p BD HEVC NCOP1 [Encoder].mkv": "Hoshi no Uta NCOP1",
-		"Downloads/TV Shows/Hoshi no Uta/S01/Hoshi_no_Uta_ED_[1080p,BluRay,x264,flac].mkv":          "Hoshi no Uta ED",
-		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta - NCOP 2 [1080p].mkv":              "Hoshi no Uta NCOP2",
-		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta - NCED (Ep 12) [1080p].mkv":        "Hoshi no Uta NCED",
-		"Downloads/TV Shows/Hoshi no Uta/S01/Bonus/Clean Credits.mkv":                               "Clean Credits",
-		// MeTube's titles keep their file names, even alone in a folder.
-		"Downloads/metube/Big Buck Bunny 60fps 4K ⧸ Official Blender Foundation Short Film.webm": "Big Buck Bunny 60fps 4K ⧸ Official Blender Foundation Short Film",
+		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta 1080p BD HEVC NCOP1 [Encoder].mkv":                "Hoshi no Uta NCOP1",
+		"Downloads/TV Shows/Hoshi no Uta/S01/Hoshi_no_Uta_ED_[1080p,BluRay,x264,flac].mkv":                         "Hoshi no Uta ED",
+		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta - NCOP 2 [1080p].mkv":                             "Hoshi no Uta NCOP2",
+		"Downloads/TV Shows/Hoshi no Uta/S01/[Subs] Hoshi no Uta - NCED (Ep 12) [1080p].mkv":                       "Hoshi no Uta NCED",
+		"Downloads/TV Shows/Hoshi no Uta/S01/Bonus/Clean Credits.mkv":                                              "Clean Credits",
+		"Downloads/metube/Big Buck Bunny 60fps 4K ⧸ Official Blender Foundation Short Film.webm":                   "Big Buck Bunny 60fps 4K ⧸ Official Blender Foundation Short Film",
 	}
 	home := t.TempDir()
 	for p := range names {
@@ -207,9 +204,9 @@ func TestRefusesPathsOutsideHome(t *testing.T) {
 	srv := serve(t, home)
 
 	for _, path := range []string{
-		"..", "../outside", "Downloads/../..", "Downloads/../../outside", // through ..
-		outside, "/", // as an absolute path
-		"Downloads/Movies/Escape", "Downloads/Outside", "Downloads/Outside/Movies", // through a link
+		"..", "../outside", "Downloads/../..", "Downloads/../../outside",
+		outside, "/",
+		"Downloads/Movies/Escape", "Downloads/Outside", "Downloads/Outside/Movies",
 	} {
 		if got := status(t, srv, "/api/sources", path); got != http.StatusNotFound {
 			t.Errorf("listing %q: %d, want 404", path, got)
@@ -222,10 +219,10 @@ func TestOpensNoSourceOutsideHome(t *testing.T) {
 	srv := serve(t, home)
 
 	for _, path := range []string{
-		"../outside/Tears.of.Steel.2012.Remux.mkv", filepath.Join(outside, "Tears.of.Steel.2012.Remux.mkv"), // through .. and as an absolute path
-		"Downloads/Movies/Escape/Tears.of.Steel.2012.Remux.mkv", "Downloads/Outside/Tears.of.Steel.2012.Remux.mkv", // through a link
-		"Moments/.saving-1.mp4", "Downloads/metube/.metube/tmp/Big Buck Bunny [aqz-KE-bpKQ].webm", // hidden
-		"Downloads/Movies", // a folder
+		"../outside/Tears.of.Steel.2012.Remux.mkv", filepath.Join(outside, "Tears.of.Steel.2012.Remux.mkv"),
+		"Downloads/Movies/Escape/Tears.of.Steel.2012.Remux.mkv", "Downloads/Outside/Tears.of.Steel.2012.Remux.mkv",
+		"Moments/.saving-1.mp4", "Downloads/metube/.metube/tmp/Big Buck Bunny [aqz-KE-bpKQ].webm",
+		"Downloads/Movies",
 	} {
 		for _, endpoint := range []string{"/api/source", "/api/source/stream"} {
 			if got := status(t, srv, endpoint, path); got != http.StatusNotFound {
@@ -235,20 +232,15 @@ func TestOpensNoSourceOutsideHome(t *testing.T) {
 	}
 }
 
-// status asks the server's endpoint about path, and returns the status.
-func status(t *testing.T, srv *httptest.Server, endpoint, path string) int {
+func status(t *testing.T, server *httptest.Server, endpoint, path string) int {
 	t.Helper()
-	res, err := http.Get(srv.URL + endpoint + "?" + url.Values{"path": {path}}.Encode())
-	if err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
-	return res.StatusCode
+	statusCode, _ := ask(t, server, http.MethodGet, endpoint+"?"+url.Values{"path": {path}}.Encode(), "")
+	return statusCode
 }
 
 func TestDeletesOnlyMeTubeDownloadsAndUploads(t *testing.T) {
 	home, outside := newHome(t)
-	uploads := filepath.Join(home, "../data/uploads")
+	uploads := filepath.Join(appData(home), "uploads")
 	tears := "Downloads/Movies/Tears of Steel (2012)/Tears.of.Steel.2012.1080p.BluRay.x264.mkv"
 	for file, contents := range map[string]string{
 		filepath.Join(uploads, "IMG_4021.MOV"): "upload",
@@ -384,7 +376,7 @@ func TestRefusesToDeleteASourceASaveNeeds(t *testing.T) {
 	if got := askToDelete(t, server, clipped); got != http.StatusConflict {
 		t.Errorf("deleting %q while a Save from it has failed: %d, want 409", clipped, got)
 	}
-	if got := askSave(t, server, http.MethodDelete, failed.ID, ""); got != http.StatusNoContent {
+	if got, _ := askSave(t, server, http.MethodDelete, failed.ID, ""); got != http.StatusNoContent {
 		t.Fatalf("dismissing the failed Save: %d", got)
 	}
 	if got := askToDelete(t, server, clipped); got != http.StatusNoContent {
@@ -394,16 +386,8 @@ func TestRefusesToDeleteASourceASaveNeeds(t *testing.T) {
 
 func askToDelete(t *testing.T, server *httptest.Server, path string) int {
 	t.Helper()
-	request, requestError := http.NewRequest(http.MethodDelete, server.URL+"/api/sources?"+url.Values{"path": {path}}.Encode(), nil)
-	if requestError != nil {
-		t.Fatal(requestError)
-	}
-	response, responseError := http.DefaultClient.Do(request)
-	if responseError != nil {
-		t.Fatal(responseError)
-	}
-	response.Body.Close()
-	return response.StatusCode
+	statusCode, _ := ask(t, server, http.MethodDelete, "/api/sources?"+url.Values{"path": {path}}.Encode(), "")
+	return statusCode
 }
 
 func TestUploadsLandInUploadsUnderTheirNames(t *testing.T) {
@@ -448,29 +432,24 @@ func TestUploadsLandInUploadsUnderTheirNames(t *testing.T) {
 	for _, name := range []string{"", "../Clip.mkv", "Videos/Clip.mkv", ".Clip.mkv", "notes.txt"} {
 		upload(t, server, name, "video", http.StatusBadRequest)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(home, "../data/uploads")); len(entries) != 4 {
+	if entries, _ := os.ReadDir(filepath.Join(appData(home), "uploads")); len(entries) != 4 {
 		t.Errorf("Uploads holds %d files after the refused uploads, want 4", len(entries))
 	}
 }
 
 func upload(t *testing.T, server *httptest.Server, name, body string, wantStatus int) string {
 	t.Helper()
-	response, postError := http.Post(server.URL+"/api/uploads?"+url.Values{"name": {name}}.Encode(), "video/quicktime", strings.NewReader(body))
-	if postError != nil {
-		t.Fatal(postError)
+	statusCode, answer := ask(t, server, http.MethodPost, "/api/uploads?"+url.Values{"name": {name}}.Encode(), body)
+	if statusCode != wantStatus {
+		t.Errorf("uploading %q: %d %s, want %d", name, statusCode, answer, wantStatus)
 	}
-	defer response.Body.Close()
-	answer, _ := io.ReadAll(response.Body)
-	if response.StatusCode != wantStatus {
-		t.Errorf("uploading %q: %s %s, want %d", name, response.Status, answer, wantStatus)
-	}
-	return string(answer)
+	return answer
 }
 
 func TestAnUploadCutOffLeavesNothingBehind(t *testing.T) {
 	home, _ := newHome(t)
 	server := serve(t, home)
-	uploads := filepath.Join(home, "../data/uploads")
+	uploads := filepath.Join(appData(home), "uploads")
 
 	connection, dialError := net.Dial("tcp", server.Listener.Addr().String())
 	if dialError != nil {
@@ -496,7 +475,7 @@ func TestAnUploadCutOffLeavesNothingBehind(t *testing.T) {
 
 func TestStartupRemovesUploadsACrashCutOff(t *testing.T) {
 	home, _ := newHome(t)
-	uploads := filepath.Join(home, "../data/uploads")
+	uploads := filepath.Join(appData(home), "uploads")
 	if makeError := os.MkdirAll(uploads, 0o755); makeError != nil {
 		t.Fatal(makeError)
 	}
@@ -513,6 +492,26 @@ func TestStartupRemovesUploadsACrashCutOff(t *testing.T) {
 	for _, name := range []string{"IMG_4021.MOV", ".DS_Store"} {
 		if _, statError := os.Lstat(filepath.Join(uploads, name)); statError != nil {
 			t.Errorf("startup removed %s: %v", name, statError)
+		}
+	}
+}
+
+func TestAMissingUploadsFolderIsRefusedWithoutItsPathOnTheServer(t *testing.T) {
+	home, _ := newHome(t)
+	server := serve(t, home)
+	data, _ := filepath.Abs(appData(home))
+	if removeError := os.RemoveAll(filepath.Join(data, "uploads")); removeError != nil {
+		t.Fatal(removeError)
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		address := "/api/sources?path=" + url.QueryEscape("Uploads/IMG_4021.MOV")
+		if method == http.MethodGet {
+			address = "/api/source?path=" + url.QueryEscape("Uploads/IMG_4021.MOV")
+		}
+		statusCode, answer := ask(t, server, method, address, "")
+		if statusCode != http.StatusNotFound || strings.Contains(answer, data) {
+			t.Errorf("%s with the uploads folder gone: %d %q, want %d naming no folder on the server", method, statusCode, answer, http.StatusNotFound)
 		}
 	}
 }

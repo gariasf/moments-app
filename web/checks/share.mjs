@@ -1,9 +1,3 @@
-// The share page check (#165): a live link's page, served by the Worker's own fetch handler over
-// a bucket in memory holding a share copy, starts by itself without sound, loops, shows and hides
-// its title and bar, takes a tap for sound, keeps its sound and Loop while hidden with the video
-// paused as iOS pauses it, reports what played, and turns into the dead page, hidden, once its
-// record is gone, in WebKit and in headless Chrome on the Mac, both muted.
-// usage: node web/checks/share.mjs
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryBucket } from "../../worker/memory-bucket.js";

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"math"
 	"net"
 	"net/http"
@@ -30,11 +29,11 @@ func TestARetrimFromTheSourceReplacesTheMoment(t *testing.T) {
 	waitForSaves(t, server)
 	file := filepath.Join(home, "Moments/Older.mp4")
 	before := formatTags(t, file)
-	posters := filepath.Join(home, "../data/cache/posters")
+	posters := filepath.Join(appData(home), "cache/posters")
 	oldPoster := posterOf(t, server, "Older")
 
 	opens := retrimOf(t, server, "Older")
-	if want := (opening{"Videos/Tracks.mkv", 4, parsed(t, before["moments.end"])}); opens != want {
+	if want := (retrimOpening{"Videos/Tracks.mkv", 4, parsed(t, before["moments.end"])}); opens != want {
 		t.Errorf("a re-trim of the Moment opens on %+v, want its Source at its stored marks, %+v", opens, want)
 	}
 	if status, why := postRetrim(t, server, "Older", map[string]any{"path": "Videos/Tracks.mkv", "start": 2.5, "end": 8.5}); status != http.StatusAccepted {
@@ -65,10 +64,8 @@ func TestARetrimFromTheSourceReplacesTheMoment(t *testing.T) {
 	if got := probed(t, file, "a:0", "stream_tags=language"); got != "spa" {
 		t.Errorf("the re-trimmed Moment's audio is in %q, want the Moment's own track's spa", got)
 	}
-	var library []moment
-	if failure := json.Unmarshal([]byte(get(t, server.URL+"/api/moments", "application/json")), &library); failure != nil {
-		t.Fatal(failure)
-	}
+	var library []libraryMoment
+	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
 	if len(library) != 3 || library[1].Title != "Older" || math.Abs(library[1].Length-(parsed(t, after["moments.end"])-start)) > 0.1 {
 		t.Errorf("the Library lists %+v, want Older second, %v s long", library, parsed(t, after["moments.end"])-start)
 	}
@@ -109,7 +106,7 @@ func TestTheSourceRuleSendsARetrimToTheMomentsOwnFile(t *testing.T) {
 			}
 			clip(t, source, replacement...)
 
-			if got, want := retrimOf(t, server, "Moment"), (opening{"Moments/Moment.mp4", 0, listedLength(t, server, "Moment")}); got != want {
+			if got, want := retrimOf(t, server, "Moment"), (retrimOpening{"Moments/Moment.mp4", 0, listedLength(t, server, "Moment")}); got != want {
 				t.Errorf("a re-trim opens on %+v, want the Moment's own file, %+v", got, want)
 			}
 			if status, why := postRetrim(t, server, "Moment", map[string]any{"path": "Videos/Tracks.mkv", "start": 2.5, "end": 8.5}); status != http.StatusConflict {
@@ -230,7 +227,7 @@ func TestARetrimThatMovesOnlyTheStartKeepsTheEnd(t *testing.T) {
 	}
 }
 
-func TestARetrimThatChangesNothingOrHasNoIdentityIsRefused(t *testing.T) {
+func TestARetrimThatChangesNothingEndsBeforeItStartsOrHasNoIdentityIsRefused(t *testing.T) {
 	home, _ := newHome(t)
 	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "8", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
 	server := serve(t, home)
@@ -243,14 +240,34 @@ func TestARetrimThatChangesNothingOrHasNoIdentityIsRefused(t *testing.T) {
 	if status, why := postRetrim(t, server, "Clip", unmoved); status != http.StatusBadRequest {
 		t.Errorf("POST a re-trim whose marks didn't move: %d %s, want %d", status, why, http.StatusBadRequest)
 	}
-	if status := statusOf(t, server.URL+"/api/moments/Untagged/retrim"); status != http.StatusConflict {
-		t.Errorf("GET a re-trim of a file without moments.* tags: %d, want %d", status, http.StatusConflict)
+	swapped := map[string]any{"path": opens.Path, "start": opens.End, "end": opens.Start}
+	if got, why := postRetrim(t, server, "Clip", swapped); got != http.StatusBadRequest {
+		t.Errorf("POST a re-trim that ends before it starts: %d %s, want %d", got, why, http.StatusBadRequest)
+	}
+	if got, _ := ask(t, server, http.MethodGet, "/api/moments/Untagged/retrim", ""); got != http.StatusConflict {
+		t.Errorf("GET a re-trim of a file without moments.* tags: %d, want %d", got, http.StatusConflict)
 	}
 	if status, why := postRetrim(t, server, "Untagged", map[string]any{"path": "Moments/Untagged.mp4", "start": 0, "end": 2}); status != http.StatusConflict {
 		t.Errorf("POST a re-trim of a file without moments.* tags: %d %s, want %d", status, why, http.StatusConflict)
 	}
 	if got := listSaves(t, server); len(got) != 0 {
 		t.Errorf("the server lists %+v, want no Saves", got)
+	}
+}
+
+func TestARetrimOfAMissingMomentIsNotFoundUnlessItsBodyIsntJSON(t *testing.T) {
+	server := serve(t, emptyLibrary(t))
+
+	if got, _ := ask(t, server, http.MethodGet, "/api/moments/Missing/retrim", ""); got != http.StatusNotFound {
+		t.Errorf("GET a re-trim of a missing Moment: %d, want %d", got, http.StatusNotFound)
+	}
+	if got, why := postRetrim(t, server, "Missing", map[string]any{"path": "Moments/Missing.mp4", "start": 0, "end": 1}); got != http.StatusNotFound {
+		t.Errorf("POST a re-trim of a missing Moment: %d %s, want %d", got, why, http.StatusNotFound)
+	}
+	for _, body := range []string{``, `not JSON`} {
+		if got, _ := ask(t, server, http.MethodPost, "/api/moments/Missing/retrim", body); got != http.StatusBadRequest {
+			t.Errorf("POST a re-trim of a missing Moment with the body %q: %d, want %d", body, got, http.StatusBadRequest)
+		}
 	}
 }
 
@@ -277,7 +294,7 @@ func TestARetrimThatFailsLeavesTheMomentAsItWasUntilRetried(t *testing.T) {
 		t.Errorf("after the failed re-trim, the Moments folder holds %q, want only what it held, %q", got, before)
 	}
 	fail.Store(false)
-	if code := askSave(t, server, http.MethodPost, failed.ID, "/retry"); code != http.StatusOK {
+	if code, _ := askSave(t, server, http.MethodPost, failed.ID, "/retry"); code != http.StatusOK {
 		t.Fatalf("POST retry of the failed re-trim: %d", code)
 	}
 	waitForSaves(t, server)
@@ -309,7 +326,7 @@ func TestAPendingRetrimHoldsItsMomentUntilDismissed(t *testing.T) {
 	if got := len(listSaves(t, server)); got != 1 {
 		t.Errorf("the server lists %d Saves, want the one re-trim", got)
 	}
-	if code := askSave(t, server, http.MethodDelete, failed.ID, ""); code != http.StatusNoContent {
+	if code, _ := askSave(t, server, http.MethodDelete, failed.ID, ""); code != http.StatusNoContent {
 		t.Fatalf("DELETE the failed re-trim: %d", code)
 	}
 	fail.Store(false)
@@ -373,6 +390,36 @@ func TestOfTwoFilesWithTheSameInstantARetrimReplacesTheOneItWasStartedOn(t *test
 	}
 }
 
+func TestOfTwoFilesWithOneTitleARetrimReplacesTheOneItWasStartedOn(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "8", "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac")
+	server := serve(t, home)
+	older, newer := filepath.Join(home, "Moments/Clip.MP4"), filepath.Join(home, "Moments/Clip.mp4")
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 2.5, "end": 4.5, "title": "Clip"})
+	waitForSaves(t, server)
+	if failure := os.Rename(newer, older); failure != nil {
+		t.Fatal(failure)
+	}
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 4.5, "end": 6.5, "title": "Clip"})
+	waitForSaves(t, server)
+	if failure := os.Rename(filepath.Join(home, "Moments/Clip (2).mp4"), newer); failure != nil {
+		t.Fatal(failure)
+	}
+	original := readFile(t, older)
+
+	if status, why := postRetrim(t, server, "Clip", map[string]any{"path": "Videos/Clip.mkv", "start": 0.5, "end": 6.5}); status != http.StatusAccepted {
+		t.Fatalf("POST the re-trim: %d %s", status, why)
+	}
+	waitForSaves(t, server)
+
+	if !bytes.Equal(readFile(t, older), original) {
+		t.Error("Clip.MP4, listed after the newer Clip.mp4, has changed, want it byte for byte")
+	}
+	if got := formatTags(t, newer)["moments.start"]; got != "0" {
+		t.Errorf("Clip.mp4, the one the re-trim started on, starts at %q, want the re-trim's, 0", got)
+	}
+}
+
 func TestARetrimWhoseMomentIsGoneLeavesAFileWithTheSameInstantAlone(t *testing.T) {
 	home, _ := newHome(t)
 	slowSource(t, home)
@@ -407,11 +454,9 @@ func TestTheSavesListNamesTheMomentARetrimReplacesByItsCurrentTitle(t *testing.T
 	server := serve(t, home)
 	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 2.5, "end": 4.5, "title": "Clip"})
 	waitForSaves(t, server)
-	var library []moment
-	if failure := json.Unmarshal([]byte(get(t, server.URL+"/api/moments", "application/json")), &library); failure != nil {
-		t.Fatal(failure)
-	}
-	identity := library[slices.IndexFunc(library, func(listed moment) bool { return listed.Title == "Clip" })].Identity
+	var library []libraryMoment
+	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
+	identity := library[slices.IndexFunc(library, func(listed libraryMoment) bool { return listed.Title == "Clip" })].Identity
 	postSave(t, server, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
 	if status, why := postRetrim(t, server, "Clip", map[string]any{"path": "Videos/Clip.mkv", "start": 0.5, "end": 6.5}); status != http.StatusAccepted {
 		t.Fatalf("POST the re-trim: %d %s", status, why)
@@ -442,15 +487,20 @@ func TestTheOldMomentPlaysUntilItsRetrimIsWhole(t *testing.T) {
 		t.Fatalf("POST the re-trim: %d %s", status, why)
 	}
 	answeredWhileSaving := false
-	for saves := listSaves(t, server); len(saves) > 0; {
+	eventually(t, "the re-trim to be done", func() ([]listedSave, bool) {
 		played := get(t, server.URL+"/api/moments/Slow/file", "video/mp4")
-		if saves = listSaves(t, server); len(saves) > 0 && saves[0].State == "saving" && saves[0].Percent > 0 {
+		current := listSaves(t, server)
+		if failed := slices.IndexFunc(current, func(listed listedSave) bool { return listed.State == "failed" }); failed >= 0 {
+			t.Fatalf("the Save %q failed: %s", current[failed].Title, current[failed].Error)
+		}
+		if len(current) > 0 && current[0].State == "saving" && current[0].Percent > 0 {
 			answeredWhileSaving = true
 			if played != string(old) {
 				t.Fatal("while the re-trim saves, the Moment plays another file, want the old one")
 			}
 		}
-	}
+		return current, len(current) == 0
+	})
 	if !answeredWhileSaving {
 		t.Error("the re-trim was never seen saving")
 	}
@@ -495,32 +545,24 @@ func TestARetrimFollowsARenameAndSurvivesARestart(t *testing.T) {
 
 func listedLength(t *testing.T, server *httptest.Server, title string) float64 {
 	t.Helper()
-	var library []moment
-	if failure := json.Unmarshal([]byte(get(t, server.URL+"/api/moments", "application/json")), &library); failure != nil {
-		t.Fatal(failure)
-	}
-	index := slices.IndexFunc(library, func(listed moment) bool { return listed.Title == title })
+	var library []libraryMoment
+	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
+	index := slices.IndexFunc(library, func(listed libraryMoment) bool { return listed.Title == title })
 	if index < 0 {
 		t.Fatalf("the Library doesn't list %q: %+v", title, library)
 	}
 	return library[index].Length
 }
 
-func statusOf(t *testing.T, address string) int {
-	t.Helper()
-	response, failure := http.Get(address)
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	response.Body.Close()
-	return response.StatusCode
+type retrimOpening struct {
+	Path  string  `json:"path"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
 }
 
-func retrimOf(t *testing.T, server *httptest.Server, title string) (opens opening) {
+func retrimOf(t *testing.T, server *httptest.Server, title string) (opens retrimOpening) {
 	t.Helper()
-	if failure := json.Unmarshal([]byte(get(t, server.URL+"/api/moments/"+url.PathEscape(title)+"/retrim", "application/json")), &opens); failure != nil {
-		t.Fatal(failure)
-	}
+	readJSON(t, []byte(get(t, server.URL+"/api/moments/"+url.PathEscape(title)+"/retrim", "application/json")), &opens)
 	return opens
 }
 
@@ -530,11 +572,5 @@ func postRetrim(t *testing.T, server *httptest.Server, title string, retrim map[
 	if failure != nil {
 		t.Fatal(failure)
 	}
-	response, failure := http.Post(server.URL+"/api/moments/"+url.PathEscape(title)+"/retrim", "application/json", bytes.NewReader(body))
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	defer response.Body.Close()
-	why, _ := io.ReadAll(response.Body)
-	return response.StatusCode, string(why)
+	return ask(t, server, http.MethodPost, "/api/moments/"+url.PathEscape(title)+"/retrim", string(body))
 }

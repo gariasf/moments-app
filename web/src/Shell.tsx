@@ -4,97 +4,42 @@ import {
 	HardDrive,
 	LayoutGrid,
 	type LucideIcon,
-	Menu,
 	Play,
 	Scissors,
 	Upload,
 	X,
 } from "lucide-react";
-import {
-	createContext,
-	type ReactNode,
-	useContext,
-	useEffect,
-	useRef,
-	useState,
-} from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
-import { type Address, readAddress, type Screen, urlOf } from "./address";
+import { type Address, readAddress, type Screen } from "./address";
+import {
+	sharingSetUp as askSharingSetUp,
+	listMoments,
+	type Moment,
+	posterUrl,
+} from "./api";
 import { MomentPlayer } from "./MomentPlayer";
-import { getJSON } from "./player";
-import { uploadProgress } from "./upload";
-
-export type LibraryMoment = {
-	title: string;
-	sourceName?: string;
-	sourcePath?: string;
-	identity?: string;
-};
-
-type LeaveGuard = (leave: () => void) => void;
-
-type Uploading = {
-	name: string;
-	loadedBytes: number;
-	totalBytes: number;
-	elapsedMs: number;
-};
+import { Poster } from "./Poster";
+import { goTo, type LeaveGuard, ShellContext } from "./shellContext";
+import { type Uploading, uploadProgress } from "./upload";
 
 const stallTimeoutMs = 15_000;
 
-const ShellContext = createContext({
-	openMenu: () => {},
-	library: undefined as LibraryMoment[] | undefined,
-	setLibrary: (_moments: LibraryMoment[]) => {},
-	leaveGuard: { current: undefined } as { current?: LeaveGuard },
-	queue: [] as string[],
-	setQueue: (_update: (titles: string[]) => string[]) => {},
-	toggleQueued: (_title: string) => {},
-	play: (_titles: string[]) => {},
-	uploading: undefined as Uploading | undefined,
-	upload: (_file: File) => {},
-	uploadError: "",
-	setUploadError: (_error: string) => {},
-	uploadCount: 0,
-	missingTitle: undefined as string | undefined,
-	sharingSetUp: false,
-	playerOpen: false,
-});
-
-export function goTo(address: Address, entry: "push" | "replace") {
-	const url = urlOf(address);
-	if (url === location.pathname + location.search) return;
-	if (entry === "push") history.pushState({ pushed: true }, "", url);
-	else history.replaceState(history.state, "", url);
-}
-
-export const useShell = () => useContext(ShellContext);
-
-export function useLeaveGuard(guard?: LeaveGuard) {
-	const { leaveGuard } = useShell();
-	useEffect(() => {
-		leaveGuard.current = guard;
-		return () => {
-			leaveGuard.current = undefined;
-		};
-	});
-}
-
 export function Shell({
-	screen,
-	onScreenChange,
+	address: { screen, title: retrimTitle },
+	onNavigate,
 	onRetrim,
 	children,
 }: {
-	screen: Screen;
-	onScreenChange: (screen: Screen, path?: string) => void;
+	address: Address;
+	onNavigate: (address: Address, path?: string) => void;
 	onRetrim: (title: string) => void;
 	children: ReactNode;
 }) {
 	const [menuOpen, setMenuOpen] = useState(false);
-	const [library, setLibrary] = useState<LibraryMoment[]>();
+	const [library, setLibrary] = useState<Moment[]>();
 	const leaveGuard = useRef<LeaveGuard>(undefined);
 	const [queue, setQueue] = useState<string[]>([]);
 	const playCount = useRef(0);
@@ -120,7 +65,7 @@ export function Shell({
 	const [missingTitle, setMissingTitle] = useState<string>();
 	const [sharingSetUp, setSharingSetUp] = useState(false);
 	useEffect(() => {
-		getJSON<{ setUp: boolean }>("/api/sharing")
+		askSharingSetUp()
 			.then((sharing) => setSharingSetUp(sharing.setUp))
 			.catch(() => {});
 	}, []);
@@ -132,6 +77,7 @@ export function Shell({
 	};
 	const here = (moment?: string): Address => ({
 		screen,
+		title: retrimTitle,
 		moment,
 		year: readAddress(location.search).year,
 	});
@@ -148,14 +94,12 @@ export function Shell({
 	};
 	const openFromAddress = async (title: string) => {
 		const asked = navigationCount.current;
-		const moments = await getJSON<LibraryMoment[]>("/api/moments").catch(
-			() => undefined,
-		);
+		const moments = await listMoments().catch(() => undefined);
 		if (asked !== navigationCount.current) return;
 		if (moments && !moments.some((moment) => moment.title === title)) {
 			const showLibrary = () => {
 				goTo({ screen: "library" }, "replace");
-				onScreenChange("library");
+				onNavigate({ screen: "library" });
 				setMissingTitle(title);
 			};
 			if (!leaveGuard.current) return showLibrary();
@@ -175,7 +119,7 @@ export function Shell({
 			const address = readAddress(location.search);
 			beginNavigation();
 			const go = () => {
-				onScreenChange(address.screen);
+				onNavigate(address);
 				setPlaying(undefined);
 				if (address.moment) openFromAddress(address.moment);
 			};
@@ -194,6 +138,7 @@ export function Shell({
 		<Sidebar
 			screen={playing ? undefined : screen}
 			momentCount={library?.length}
+			library={library}
 			queue={queue}
 			onRemove={(title) =>
 				setQueue((titles) => titles.filter((other) => other !== title))
@@ -206,8 +151,10 @@ export function Shell({
 				beginNavigation();
 				setPlaying(undefined);
 				const go = () => {
-					goTo(nextScreen === screen ? here() : { screen: nextScreen }, "push");
-					onScreenChange(nextScreen, path);
+					const address =
+						nextScreen === screen ? here() : { screen: nextScreen };
+					goTo(address, "push");
+					onNavigate(address, path);
 				};
 				if (nextScreen === screen || !leaveGuard.current) return go();
 				goTo({ screen }, "push");
@@ -264,7 +211,9 @@ export function Shell({
 						onRetrim={(title) => {
 							beginNavigation();
 							setPlaying(undefined);
-							onRetrim(title);
+							if (!leaveGuard.current) return onRetrim(title);
+							goTo({ screen }, "replace");
+							leaveGuard.current(() => onRetrim(title));
 						}}
 						queueToggle={
 							playing.asQueue
@@ -281,27 +230,10 @@ export function Shell({
 	);
 }
 
-export function Toolbar({ children }: { children: ReactNode }) {
-	const { openMenu } = useShell();
-	return (
-		<header className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b bg-background px-4">
-			<Button
-				variant="ghost"
-				size="icon"
-				aria-label="Menu"
-				className="-ml-1.5 md:hidden"
-				onClick={openMenu}
-			>
-				<Menu />
-			</Button>
-			{children}
-		</header>
-	);
-}
-
 function Sidebar({
 	screen,
 	momentCount,
+	library,
 	queue,
 	onRemove,
 	onClear,
@@ -312,6 +244,7 @@ function Sidebar({
 }: {
 	screen?: Screen;
 	momentCount?: number;
+	library?: Moment[];
 	queue: string[];
 	onRemove: (title: string) => void;
 	onClear: () => void;
@@ -397,12 +330,12 @@ function Sidebar({
 										{index + 1}
 									</span>
 									<span className="aspect-video w-10 shrink-0 overflow-hidden rounded-sm bg-black">
-										<img
-											src={`/api/moments/${encodeURIComponent(title)}/poster`}
-											alt=""
-											onError={(event) => {
-												event.currentTarget.hidden = true;
-											}}
+										<Poster
+											src={posterUrl(
+												title,
+												library?.find((moment) => moment.title === title)
+													?.start,
+											)}
 											className="size-full object-contain"
 										/>
 									</span>
@@ -507,7 +440,6 @@ function useUpload() {
 			elapsedMs: 0,
 		});
 		const startedAt = performance.now();
-		// XHR, since fetch reports no upload progress.
 		const request = new XMLHttpRequest();
 		currentRequest.current = request;
 		request.open(

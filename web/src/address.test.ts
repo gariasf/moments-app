@@ -64,6 +64,16 @@ test("the re-trim screen shows in the address with its Moment's title", () => {
 	assert.deepEqual(readAddress("?title=Docking"), { screen: "library" });
 });
 
+test("a Moment playing over the re-trim screen keeps the Re-trim's title", () => {
+	const url = urlOf({ screen: "retrim", title: "Docking", moment: "Launch" });
+	assert.equal(url, "/?screen=retrim&title=Docking&moment=Launch");
+	assert.deepEqual(readAddress(url.slice(1)), {
+		screen: "retrim",
+		title: "Docking",
+		moment: "Launch",
+	});
+});
+
 test("an address naming no screen the app has, or an empty title, opens the Library", () => {
 	assert.deepEqual(readAddress("?screen=settings"), { screen: "library" });
 	assert.deepEqual(readAddress("?moment="), { screen: "library" });

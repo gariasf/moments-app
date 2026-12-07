@@ -11,8 +11,6 @@ import (
 	"strings"
 )
 
-// A listing is what the Source browser shows: folders, and videos with their
-// sizes in bytes. Paths are relative to Home, as Files shows them.
 type listing struct {
 	Folders []folder `json:"folders"`
 	Videos  []video  `json:"videos"`
@@ -24,45 +22,45 @@ type folder struct {
 }
 
 type video struct {
-	Name       string `json:"name"` // the file's
+	Name       string `json:"name"`
 	Path       string `json:"path"`
-	Size       int64  `json:"size"`
-	SourceName string `json:"sourceName"` // from its folders, as the Trimmer shows it (sourceName)
+	SizeBytes  int64  `json:"size"`
+	SourceName string `json:"sourceName"`
 	Deletable  bool   `json:"deletable,omitempty"`
 }
 
-// videoExts recognises videos by extension. .ts is left out: in a Home it's
-// TypeScript as often as video.
-var videoExts = map[string]bool{
+// Must match videoExtensions in web/src/upload.ts. No .ts: in a Home it's TypeScript as often as video.
+var videoExtensions = map[string]bool{
 	".avi": true, ".m2ts": true, ".m4v": true, ".mkv": true, ".mov": true, ".mp4": true,
 	".mpeg": true, ".mpg": true, ".mts": true, ".webm": true, ".wmv": true,
 }
 
-// isVideo reports whether e is a video file. A link isn't one.
-func isVideo(e fs.DirEntry) bool {
-	return e.Type().IsRegular() && videoExts[strings.ToLower(path.Ext(e.Name()))]
+func isVideo(entry fs.DirEntry) bool {
+	return entry.Type().IsRegular() && videoExtensions[strings.ToLower(path.Ext(entry.Name()))]
 }
 
-// hidden reports whether the page never sees the file or folder at p in Home:
-// the Moments folder, since a Moment isn't a Source, a folder named Uploads,
-// since the page's Uploads are in app data, and dotfiles and dot-folders, with
-// all that's in them.
-func hidden(p string) bool {
+func hidden(entryPath string) bool {
 	for _, shadowed := range []string{"Moments", "Uploads"} {
-		if p == shadowed || strings.HasPrefix(p, shadowed+"/") {
+		if entryPath == shadowed || strings.HasPrefix(entryPath, shadowed+"/") {
 			return true
 		}
 	}
-	return p != "." && strings.HasPrefix(p, ".") || strings.Contains(p, "/.")
+	return entryPath != "." && strings.HasPrefix(entryPath, ".") || strings.Contains(entryPath, "/.")
 }
 
-// sourceFile opens the file at sourcePath, a path as the page sends it, in
-// home, or in Uploads in the app data folder data. Like a listing, it can't
-// reach outside either or into hidden folders.
+// Its error names the folder as the page does, never the data folder's path on the server.
+func openUploads(data string) (*os.Root, error) {
+	uploads, openError := os.OpenRoot(filepath.Join(data, "uploads"))
+	if pathError := (*fs.PathError)(nil); errors.As(openError, &pathError) {
+		return nil, &fs.PathError{Op: pathError.Op, Path: "Uploads", Err: pathError.Err}
+	}
+	return uploads, openError
+}
+
 func sourceFile(home *os.Root, data, sourcePath string) (*os.File, error) {
 	root, inside := home, sourcePath
 	if inUploads, found := strings.CutPrefix(sourcePath, "Uploads/"); found {
-		uploads, openError := os.OpenRoot(filepath.Join(data, "uploads"))
+		uploads, openError := openUploads(data)
 		if openError != nil {
 			return nil, openError
 		}
@@ -101,12 +99,9 @@ func listUploads(data, query string) (listing, error) {
 }
 
 func uploadable(name string) bool {
-	return name == path.Base(name) && !strings.HasPrefix(name, ".") && videoExts[strings.ToLower(path.Ext(name))]
+	return name == path.Base(name) && !strings.HasPrefix(name, ".") && videoExtensions[strings.ToLower(path.Ext(name))]
 }
 
-// receiveUpload streams body into Uploads, in the app data folder data, as a
-// dotfile until it's whole, then puts it in place under name. A body cut off
-// leaves nothing behind.
 func receiveUpload(data, name string, body io.Reader) (video, error) {
 	uploads := filepath.Join(data, "uploads")
 	temporary, createError := os.CreateTemp(uploads, ".uploading-*")
@@ -114,7 +109,7 @@ func receiveUpload(data, name string, body io.Reader) (video, error) {
 		return video{}, createError
 	}
 	defer os.Remove(temporary.Name())
-	size, copyError := io.Copy(temporary, body)
+	sizeBytes, copyError := io.Copy(temporary, body)
 	if failure := errors.Join(copyError, temporary.Sync(), temporary.Close()); failure != nil {
 		return video{}, failure
 	}
@@ -123,14 +118,13 @@ func receiveUpload(data, name string, body io.Reader) (video, error) {
 	if placeError != nil {
 		return video{}, placeError
 	}
-	return video{Name: placed + extension, Path: "Uploads/" + placed + extension, Size: size, SourceName: placed, Deletable: true}, nil
+	return video{Name: placed + extension, Path: "Uploads/" + placed + extension, SizeBytes: sizeBytes, SourceName: placed, Deletable: true}, nil
 }
 
 var errNotDeletable = errors.New("Moments deletes only the videos in Uploads and Downloads/metube")
 
-// Opened as a root, the folder refuses links and ".." out of it.
 func deletableFolder(home *os.Root, data, sourcePath string) (root *os.Root, inside string, failure error) {
-	if sourcePath != path.Clean(sourcePath) || !videoExts[strings.ToLower(path.Ext(sourcePath))] {
+	if sourcePath != path.Clean(sourcePath) || !videoExtensions[strings.ToLower(path.Ext(sourcePath))] {
 		return nil, "", errNotDeletable
 	}
 	if inside, found := strings.CutPrefix(sourcePath, "Downloads/metube/"); found && !hidden(sourcePath) {
@@ -141,7 +135,7 @@ func deletableFolder(home *os.Root, data, sourcePath string) (root *os.Root, ins
 		return root, inside, failure
 	}
 	if inside, found := strings.CutPrefix(sourcePath, "Uploads/"); found && !hidden(inside) {
-		root, failure = os.OpenRoot(filepath.Join(data, "uploads"))
+		root, failure = openUploads(data)
 		return root, inside, failure
 	}
 	return nil, "", errNotDeletable
@@ -173,48 +167,76 @@ func deletable(home *os.Root, data, sourcePath string) bool {
 	return failure == nil
 }
 
-// listFolder lists the folder dir in home, "" being Home itself. Links aren't
-// listed.
-func listFolder(home fs.FS, dir string) (listing, error) {
-	if dir == "" {
-		dir = "."
+func deleteSource(home *os.Root, data string, line *saves, sourcePath string) error {
+	root, inside, sourceInfo, checkError := checkDeletable(home, data, sourcePath)
+	if checkError != nil {
+		return checkError
 	}
-	if hidden(dir) {
-		return listing{}, &fs.PathError{Op: "open", Path: dir, Err: fs.ErrNotExist}
+	defer root.Close()
+	isSource := func(savePath string) bool {
+		saved, statError := home.Stat(savePath)
+		return path.Clean(savePath) == sourcePath || statError == nil && os.SameFile(sourceInfo, saved)
 	}
-	entries, readError := fs.ReadDir(home, dir)
+	return line.unless(func(listed save) bool { return isSource(listed.Path) }, errSourceNeeded, func() error { return root.Remove(inside) })
+}
+
+func listSources(home *os.Root, data, search, folderPath string) (listing, error) {
+	var listed listing
+	var listError error
+	switch {
+	case strings.TrimSpace(search) != "":
+		listed = searchVideos(home.FS(), search)
+		uploaded, _ := listUploads(data, search)
+		listed.Videos = append(listed.Videos, uploaded.Videos...)
+	case folderPath == "Uploads":
+		listed, listError = listUploads(data, "")
+	default:
+		listed, listError = listFolder(home.FS(), folderPath)
+	}
+	if listError != nil {
+		return listing{}, listError
+	}
+	for index := range listed.Videos {
+		listed.Videos[index].Deletable = deletable(home, data, listed.Videos[index].Path)
+	}
+	return listed, nil
+}
+
+func listFolder(home fs.FS, folderPath string) (listing, error) {
+	if folderPath == "" {
+		folderPath = "."
+	}
+	if hidden(folderPath) {
+		return listing{}, &fs.PathError{Op: "open", Path: folderPath, Err: fs.ErrNotExist}
+	}
+	entries, readError := fs.ReadDir(home, folderPath)
 	if readError != nil {
 		return listing{}, readError
 	}
 	listed := listing{Folders: []folder{}, Videos: []video{}}
 	for _, entry := range entries {
-		entryPath := path.Join(dir, entry.Name())
+		entryPath := path.Join(folderPath, entry.Name())
 		switch {
 		case hidden(entryPath):
 		case entry.IsDir():
 			listed.Folders = append(listed.Folders, folder{entry.Name(), entryPath})
 		case isVideo(entry):
-			if info, infoError := entry.Info(); infoError == nil { // else gone since the folder was read
-				listed.Videos = append(listed.Videos, video{Name: entry.Name(), Path: entryPath, Size: info.Size(), SourceName: sourceName(home, entryPath)})
+			if info, infoError := entry.Info(); infoError == nil {
+				listed.Videos = append(listed.Videos, video{Name: entry.Name(), Path: entryPath, SizeBytes: info.Size(), SourceName: sourceName(home, entryPath)})
 			}
 		}
 	}
 	return listed, nil
 }
 
-// searchVideos finds the videos in home whose path has every word of query
-// in it, ignoring case, so file and folder names both match. Links aren't
-// followed.
-//
-// ponytail: walks all of Home per search, about 1,400 files and folders on
-// the Umbrel; an index if that grows a hundredfold.
+// ponytail: walks all of Home per search, about 1,400 files and folders on the Umbrel; an index if that grows a hundredfold.
 func searchVideos(home fs.FS, query string) listing {
 	words := strings.Fields(strings.ToLower(query))
 	found := listing{Folders: []folder{}, Videos: []video{}}
 	fs.WalkDir(home, ".", func(entryPath string, entry fs.DirEntry, walkError error) error {
 		switch {
 		case walkError != nil:
-			return nil // an unreadable folder: search the rest
+			return nil
 		case hidden(entryPath) && entry.IsDir():
 			return fs.SkipDir
 		case hidden(entryPath) || !isVideo(entry):
@@ -227,7 +249,7 @@ func searchVideos(home fs.FS, query string) listing {
 			}
 		}
 		if info, infoError := entry.Info(); infoError == nil {
-			found.Videos = append(found.Videos, video{Name: entry.Name(), Path: entryPath, Size: info.Size(), SourceName: sourceName(home, entryPath)})
+			found.Videos = append(found.Videos, video{Name: entry.Name(), Path: entryPath, SizeBytes: info.Size(), SourceName: sourceName(home, entryPath)})
 		}
 		return nil
 	})
@@ -235,91 +257,62 @@ func searchVideos(home fs.FS, query string) listing {
 }
 
 var (
-	// movieFolder matches a movie folder's name, as Jellyfin names them, up to
-	// its year: Tears of Steel (2012), then maybe tags, such as [1080p].
-	movieFolder = regexp.MustCompile(`^.*?\(\d{4}\)`)
-	// sample matches the file name of a release's sample, such as
-	// sample-Movie.2008.mkv or Movie.2008.Sample.mkv.
-	sample = regexp.MustCompile(`(?i)^sample-|[-_. ]sample\.[^.]+$`)
-	// seasonFolder matches a season folder's name, such as Season 2 or S01,
-	// with its season.
-	seasonFolder = regexp.MustCompile(`(?i)^(?:season ?|s)(\d+)$`)
-	// episodeCode finds an episode's code in a file name: S02E07, which
-	// releases also write S02 E07, s2e7, or S02E01E02 for two episodes.
-	episodeCode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(s\d+ ?e\d+(?:e\d+)*)(?:[^a-z0-9]|$)`)
-	// creditless finds the opening or ending anime releases add, with or
-	// without its credits, in capitals: OP, ED, NCOP1, NCED 2.
-	creditless = regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:NC)?(?:OP|ED)) ?(\d*)(?:[^A-Za-z0-9]|$)`)
-	// episodeNumber finds an episode numbered within its season, as anime
-	// releases number them: Ep 01, EP1, Session_01, or Ep 11.5 between two.
+	movieFolder   = regexp.MustCompile(`^.*?\(\d{4}\)`)
+	sample        = regexp.MustCompile(`(?i)^sample-|[-_. ]sample\.[^.]+$`)
+	seasonFolder  = regexp.MustCompile(`(?i)^(?:season ?|s)(\d+)$`)
+	episodeCode   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(s\d+ ?e\d+(?:e\d+)*)(?:[^a-z0-9]|$)`)
+	creditless    = regexp.MustCompile(`(?:^|[^A-Za-z0-9])((?:NC)?(?:OP|ED)) ?(\d*)(?:[^A-Za-z0-9]|$)`)
 	episodeNumber = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ep|session)[ ._]?(\d+)(\.\d)?(?:[^a-z0-9]|$)`)
-	// number finds each number in an episode's code.
-	number = regexp.MustCompile(`\d+`)
+	number        = regexp.MustCompile(`\d+`)
 )
 
-// sourceName names the Source at p in home the way the owner thinks of it,
-// from its folders (#10): in a season folder, by the show and the episode
-// code, as Pioneer One S02E07; the one video in a movie folder, samples aside,
-// by the folder's name up to the year, as Tears of Steel (2012); any other
-// by its file's name without the extension, as MeTube's titles and uploads.
-func sourceName(home fs.FS, p string) string {
-	dir, base := path.Dir(p), strings.TrimSuffix(path.Base(p), path.Ext(p))
-	if season := seasonFolder.FindStringSubmatch(path.Base(dir)); season != nil {
+func sourceName(home fs.FS, sourcePath string) string {
+	folderPath, base := path.Dir(sourcePath), strings.TrimSuffix(path.Base(sourcePath), path.Ext(sourcePath))
+	if season := seasonFolder.FindStringSubmatch(path.Base(folderPath)); season != nil {
 		if code := episode(base, season[1]); code != "" {
-			return path.Base(path.Dir(dir)) + " " + code
+			return path.Base(path.Dir(folderPath)) + " " + code
 		}
 	}
-	if movie := movieFolder.FindString(path.Base(dir)); movie != "" && onlyVideo(home, p) {
+	if movie := movieFolder.FindString(path.Base(folderPath)); movie != "" && onlyVideo(home, sourcePath) {
 		return movie
 	}
 	return base
 }
 
-// episode finds the code of the episode in base, a file name without its
-// extension, in a season folder of the season season, such as S02E07; ""
-// when it has none. An opening or ending goes before an episode's number,
-// which it can name: NCED (Ep 12).
 func episode(base, season string) string {
-	if m := episodeCode.FindStringSubmatch(base); m != nil {
-		return twoDigits(strings.ToUpper(strings.ReplaceAll(m[1], " ", "")))
+	if matched := episodeCode.FindStringSubmatch(base); matched != nil {
+		return twoDigits(strings.ToUpper(strings.ReplaceAll(matched[1], " ", "")))
 	}
-	if m := creditless.FindStringSubmatch(base); m != nil {
-		return m[1] + m[2]
+	if matched := creditless.FindStringSubmatch(base); matched != nil {
+		return matched[1] + matched[2]
 	}
-	if m := episodeNumber.FindStringSubmatch(base); m != nil {
-		return twoDigits("S"+season+"E"+m[1]) + m[2]
+	if matched := episodeNumber.FindStringSubmatch(base); matched != nil {
+		return twoDigits("S"+season+"E"+matched[1]) + matched[2]
 	}
 	return ""
 }
 
-// twoDigits writes each number in code with two digits at least: S2E7 as
-// S02E07.
 func twoDigits(code string) string {
-	return number.ReplaceAllStringFunc(code, func(n string) string {
-		return strings.Repeat("0", max(0, 2-len(n))) + n
+	return number.ReplaceAllStringFunc(code, func(digits string) string {
+		return strings.Repeat("0", max(0, 2-len(digits))) + digits
 	})
 }
 
-// onlyVideo reports whether p is the only video in its folder in home, samples
-// aside.
-//
-// ponytail: reads the folder again for each video in a movie folder; a search
-// listing every video in Home took 40 ms on the Umbrel with it. Count each
-// folder's videos once if listings slow down.
-func onlyVideo(home fs.FS, p string) bool {
-	if sample.MatchString(path.Base(p)) {
+// ponytail: reads the folder again for each video in a movie folder, 40 ms for a search listing every video in Home on the Umbrel; count each folder's videos once if listings slow down.
+func onlyVideo(home fs.FS, sourcePath string) bool {
+	if sample.MatchString(path.Base(sourcePath)) {
 		return false
 	}
-	dir := path.Dir(p)
-	entries, err := fs.ReadDir(home, dir)
-	if err != nil {
+	folderPath := path.Dir(sourcePath)
+	entries, readError := fs.ReadDir(home, folderPath)
+	if readError != nil {
 		return false
 	}
-	n := 0
-	for _, e := range entries {
-		if isVideo(e) && !hidden(path.Join(dir, e.Name())) && !sample.MatchString(e.Name()) {
-			n++
+	count := 0
+	for _, entry := range entries {
+		if isVideo(entry) && !hidden(path.Join(folderPath, entry.Name())) && !sample.MatchString(entry.Name()) {
+			count++
 		}
 	}
-	return n == 1
+	return count == 1
 }

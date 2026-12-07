@@ -1,10 +1,8 @@
-// Opens a check page in the system WebKit, Safari's engine, until killed or [seconds] pass.
-// usage: wkrun <url> [seconds] [script file run at the start of each document]
 import AppKit
 import WebKit
 
 let url = URL(string: CommandLine.arguments[1])!
-let seconds = Double(CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "300")!
+let limitSeconds = Double(CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "300")!
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)  // never activated, so it never takes focus (.accessory does)
 
@@ -13,7 +11,7 @@ final class Visibility: NSObject, WKScriptMessageHandlerWithReply {
         _ controller: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
-        web.isHidden = message.body as? Bool ?? false
+        webView.isHidden = message.body as? Bool ?? false
         replyHandler(nil, nil)
     }
 }
@@ -23,28 +21,28 @@ final class Tap: NSObject, WKScriptMessageHandlerWithReply {
         _ controller: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
-        web.callAsyncJavaScript(
+        webView.callAsyncJavaScript(
             "document.querySelector(selector).click()", arguments: ["selector": message.body as? String ?? ""],
             in: nil, in: .page
         ) { _ in replyHandler(nil, nil) }
     }
 }
 
-let config = WKWebViewConfiguration()
+let configuration = WKWebViewConfiguration()
 let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
 let sound = query.contains { item in item.name == "sound" }
 let taps = query.contains { item in item.name == "tap" }
-config.mediaTypesRequiringUserActionForPlayback = sound ? [] : .audio
-config.websiteDataStore = .nonPersistent()
-config.userContentController.addScriptMessageHandler(Visibility(), contentWorld: .page, name: "setHidden")
-config.userContentController.addScriptMessageHandler(Tap(), contentWorld: .page, name: "tap")
+configuration.mediaTypesRequiringUserActionForPlayback = sound ? [] : .audio
+configuration.websiteDataStore = .nonPersistent()
+configuration.userContentController.addScriptMessageHandler(Visibility(), contentWorld: .page, name: "setHidden")
+configuration.userContentController.addScriptMessageHandler(Tap(), contentWorld: .page, name: "tap")
 if CommandLine.arguments.count > 3 {
     let source = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
-    config.userContentController.addUserScript(
+    configuration.userContentController.addUserScript(
         WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
 }
-let rect = NSRect(x: 40, y: 40, width: 520, height: 340)
-let web = WKWebView(frame: rect, configuration: config)
+let windowFrame = NSRect(x: 40, y: 40, width: 520, height: 340)
+let webView = WKWebView(frame: windowFrame, configuration: configuration)
 // The view, not the page, mutes sound and taps' sound: WebKit suspends silent playback once hidden.
 if sound || taps {
     let setMuted = Selector(("_setPageMuted:"))
@@ -57,22 +55,20 @@ if sound || taps {
     }
     typealias SetPageMuted = @convention(c) (WKWebView, Selector, UInt) -> Void
     typealias MediaMutedState = @convention(c) (WKWebView, Selector) -> UInt
-    unsafeBitCast(method_getImplementation(setter), to: SetPageMuted.self)(web, setMuted, 1)
-    if unsafeBitCast(method_getImplementation(getter), to: MediaMutedState.self)(web, mutedState) & 1 == 0 {
+    unsafeBitCast(method_getImplementation(setter), to: SetPageMuted.self)(webView, setMuted, 1)
+    if unsafeBitCast(method_getImplementation(getter), to: MediaMutedState.self)(webView, mutedState) & 1 == 0 {
         FileHandle.standardError.write(Data("the page didn't mute: its sound would reach the speakers\n".utf8))
         exit(3)
     }
 }
-let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+let window = NSWindow(contentRect: windowFrame, styleMask: [.titled], backing: .buffered, defer: false)
 window.title = "Moments browser check (muted, closes itself)"
-window.contentView = web
+window.contentView = webView
 window.level = .floating  // kept visible: WebKit throttles hidden pages
 window.orderFrontRegardless()
-web.load(URLRequest(url: url))
-DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exit(1) }
+webView.load(URLRequest(url: url))
+DispatchQueue.main.asyncAfter(deadline: .now() + limitSeconds) { exit(1) }
 
-// A hidden window, under a locked or sleeping screen say, would get the page throttled until it
-// times out, so it ends the run with the reason instead.
 func endIfHidden() {
     if !window.occlusionState.contains(.visible) {
         FileHandle.standardError.write(Data("the window is hidden: is the screen locked or asleep?\n".utf8))

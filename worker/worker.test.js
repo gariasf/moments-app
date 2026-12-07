@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { beginPlay, seek, timeUpdate } from "../web/src/play.ts";
 import { MemoryBucket } from "./memory-bucket.js";
-import worker from "./worker.js";
+import worker, { countedPlay } from "./worker.js";
 
 const exampleRecord = JSON.parse(
 	readFileSync(new URL("examples/record.json", import.meta.url), "utf8"),
@@ -506,6 +507,36 @@ test("a report out of bounds, or for a dead link, gets the dead page and writes 
 	);
 });
 
+test("an endless report gets the dead page once its first KB is read", {
+	timeout: 2000,
+}, async (context) => {
+	const dead = await snapshot(await fetchFrom(new MemoryBucket(), "/"));
+	let pulls = 0;
+	let cancelled = false;
+	const endless = new ReadableStream({
+		async pull(controller) {
+			pulls++;
+			await new Promise((resolve) => setTimeout(resolve));
+			if (context.signal.aborted) controller.close();
+			else controller.enqueue(new Uint8Array(1024).fill(32));
+		},
+		cancel() {
+			cancelled = true;
+		},
+	});
+	const bucket = liveBucket();
+	const before = new Map(bucket.objects);
+	const response = await fetchFrom(bucket, `/${token}/report`, {
+		method: "POST",
+		body: endless,
+		duplex: "half",
+	});
+	assert.deepEqual(await snapshot(response), dead);
+	assert.ok(pulls <= 4, `${pulls} pulls`);
+	assert.ok(cancelled);
+	assert.deepEqual(bucket.objects, before);
+});
+
 test("two reports racing for one counts object are both counted", async () => {
 	const bucket = liveBucket();
 	const responses = await Promise.all([
@@ -543,6 +574,72 @@ test("two reports racing for counts not yet made are both counted", async () => 
 	await Promise.all([report(bucket, begun), report(bucket, begun)]);
 	assert.ok(bucket.refusedPuts > 0, "the reports raced");
 	assert.equal(counts(bucket).plays, 2);
+});
+
+test("the page counts a Play as the app does", () => {
+	const watching = {
+		durationSeconds: 10,
+		visible: true,
+		muted: false,
+		pictureInPicture: false,
+		airPlay: false,
+	};
+	const hidden = { visible: false };
+	const sequences = {
+		watched: [[0], [0.25], [0.5], [3], [7.75]],
+		paused: [[2], [2], [2]],
+		"seek back": [[1], [6], "seek", [2], [2.25], [1.5]],
+		wrap: [[8], [9.5], [9.9], [0.2], [1], [9.75], [0.5]],
+		"hidden with sound": [
+			[0],
+			[1, hidden],
+			[4, hidden],
+			[9.8, hidden],
+			[0.1],
+			[2],
+		],
+		"hidden muted": [
+			[0, { muted: true }],
+			[3, { ...hidden, muted: true }],
+			[5],
+		],
+		"Picture in Picture": [
+			[0],
+			[2, { ...hidden, pictureInPicture: true }],
+			[9.9, { ...hidden, pictureInPicture: true }],
+			[0.3, hidden],
+			[1],
+		],
+	};
+	const compared = [
+		"watchedSeconds",
+		"listenedSeconds",
+		"loops",
+		"positionSeconds",
+		"audience",
+	];
+	const fields = (play) =>
+		Object.fromEntries(compared.map((field) => [field, play[field]]));
+	for (const [name, [[firstSeconds, firstFields], ...steps]] of Object.entries(
+		sequences,
+	)) {
+		const first = { ...watching, ...firstFields, timeSeconds: firstSeconds };
+		let app = beginPlay(first, "2026-12-07T10:00:00+01:00", false);
+		let page = countedPlay(undefined, first);
+		assert.deepEqual(fields(page), fields(app), name);
+		for (const step of steps) {
+			if (step === "seek") {
+				app = seek(app);
+				page = { ...page, sought: true };
+				continue;
+			}
+			const [timeSeconds, stepFields] = step;
+			const clock = { ...watching, ...stepFields, timeSeconds };
+			app = timeUpdate(app, clock);
+			page = countedPlay(page, clock);
+			assert.deepEqual(fields(page), fields(app), `${name} at ${timeSeconds}`);
+		}
+	}
 });
 
 test("a report that loses the race four times is dropped", async () => {

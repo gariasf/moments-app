@@ -23,8 +23,57 @@ const STYLE = [
 	".stage:not(.paused) .play-icon,.paused .pause-icon,.stage:not(.muted) .muted-icon,.muted .sound-icon{display:none}",
 ].join("");
 
+const REPORT_LIMITS = { seconds: 120, loops: 120 };
+const REPORT_LIMIT_BYTES = 1024;
+
 // Runs in the Viewer's browser from its source text: it may use no name from this module.
-function player() {
+export function countedPlay(play, clock) {
+	const audience =
+		clock.visible || clock.pictureInPicture || clock.airPlay
+			? "watched"
+			: clock.muted
+				? "dropped"
+				: "listened";
+	if (!play)
+		return {
+			plays: 1,
+			watchedSeconds: 0,
+			listenedSeconds: 0,
+			loops: 0,
+			positionSeconds: clock.timeSeconds,
+			audience,
+			sought: false,
+		};
+	// Must exceed the gap between time updates, up to 250 ms.
+	const wrapSlackSeconds = 1;
+	const from = play.positionSeconds;
+	const to = clock.timeSeconds;
+	const jumped = play.sought || to < from;
+	const wrapped =
+		jumped &&
+		to < from &&
+		from >= clock.durationSeconds - wrapSlackSeconds &&
+		to <= wrapSlackSeconds;
+	const movedSeconds = wrapped
+		? clock.durationSeconds - from + to
+		: jumped
+			? 0
+			: to - from;
+	const watched = play.audience === "watched";
+	return {
+		...play,
+		watchedSeconds: play.watchedSeconds + (watched ? movedSeconds : 0),
+		listenedSeconds:
+			play.listenedSeconds + (play.audience === "listened" ? movedSeconds : 0),
+		loops: play.loops + (watched && wrapped ? 1 : 0),
+		positionSeconds: to,
+		audience,
+		sought: false,
+	};
+}
+
+// Runs in the Viewer's browser from its source text: it may use no name from this module.
+function player(countedPlay, reportLimits) {
 	const stage = document.querySelector(".stage");
 	const video = stage.querySelector("video");
 	const videoUrl = video.src;
@@ -46,57 +95,38 @@ function player() {
 	let videoPausedAtMs = Number.NEGATIVE_INFINITY;
 	let viewerPaused = false;
 
-	const audienceNow = () =>
-		!document.hidden ||
-		document.pictureInPictureElement === video ||
-		video.webkitPresentationMode === "picture-in-picture" ||
-		video.webkitCurrentPlaybackTargetIsWireless === true
-			? "watched"
-			: clockElement.muted
-				? "dropped"
-				: "listened";
-
-	// Must exceed the gap between time updates, up to 250 ms.
-	const wrapSlackSeconds = 1;
+	const clockNow = () => ({
+		timeSeconds: clockElement.currentTime,
+		durationSeconds: video.duration,
+		visible: !document.hidden,
+		muted: clockElement.muted,
+		pictureInPicture:
+			document.pictureInPictureElement === video ||
+			video.webkitPresentationMode === "picture-in-picture",
+		airPlay: video.webkitCurrentPlaybackTargetIsWireless === true,
+	});
+	const audienceNow = () => countedPlay(undefined, clockNow()).audience;
 
 	function count() {
-		if (!unsent) return;
-		const from = unsent.positionSeconds;
-		const to = clockElement.currentTime;
-		const jumped = unsent.sought || to < from;
-		const wrapped =
-			jumped &&
-			to < from &&
-			from >= video.duration - wrapSlackSeconds &&
-			to <= wrapSlackSeconds;
-		const movedSeconds = wrapped
-			? video.duration - from + to
-			: jumped
-				? 0
-				: to - from;
-		if (unsent.audience === "watched") {
-			unsent.watchedSeconds += movedSeconds;
-			if (wrapped) unsent.loops++;
-		} else if (unsent.audience === "listened")
-			unsent.listenedSeconds += movedSeconds;
-		unsent.positionSeconds = to;
-		unsent.audience = audienceNow();
-		unsent.sought = false;
+		if (unsent) unsent = countedPlay(unsent, clockNow());
 	}
 
 	function sendReport() {
 		count();
 		if (!unsent) return;
 		const rounded = (seconds) => Math.round(seconds * 1000) / 1000;
-		// The Worker refuses a report over 120 s; 119 leaves room for rounding.
-		const watchedSeconds = rounded(Math.min(unsent.watchedSeconds, 119));
+		// One second under the Worker's limit leaves room for rounding.
+		const secondsLimit = reportLimits.seconds - 1;
+		const watchedSeconds = rounded(
+			Math.min(unsent.watchedSeconds, secondsLimit),
+		);
 		const added = {
 			plays: unsent.plays,
 			watchedSeconds,
 			listenedSeconds: rounded(
-				Math.min(unsent.listenedSeconds, 119 - watchedSeconds),
+				Math.min(unsent.listenedSeconds, secondsLimit - watchedSeconds),
 			),
-			loops: Math.min(unsent.loops, 120),
+			loops: Math.min(unsent.loops, reportLimits.loops),
 		};
 		if (Object.values(added).every((number) => number === 0)) return;
 		navigator.sendBeacon(`${location.pathname}/report`, JSON.stringify(added));
@@ -140,7 +170,6 @@ function player() {
 		stage.classList.remove("showing");
 	}
 
-	// iOS pauses a hidden <video> with sound, never an <audio>, so the sound moves there while hidden.
 	function followVisibility() {
 		if (document.hidden) {
 			// iOS may pause the video for the lock before the page hears it is hidden.
@@ -271,15 +300,7 @@ function player() {
 	video.addEventListener("playing", () => {
 		startButton.hidden = true;
 		if (unsent) return;
-		unsent = {
-			plays: 1,
-			watchedSeconds: 0,
-			listenedSeconds: 0,
-			loops: 0,
-			positionSeconds: video.currentTime,
-			audience: audienceNow(),
-			sought: false,
-		};
+		unsent = countedPlay(undefined, clockNow());
 		sendReport();
 	});
 	video.addEventListener("seeking", () => {
@@ -329,10 +350,10 @@ function player() {
 	);
 }
 
-const SCRIPT = `(${player})()`;
+const SCRIPT = `(${player})(${countedPlay}, ${JSON.stringify(REPORT_LIMITS)})`;
 
 // The SHA-256 of SCRIPT and of STYLE: change each with its source, or the page loses it.
-const SCRIPT_HASH = "sha256-1Fyf4Sue6KvLdppoBTbTmPXeb+iIxA7nqLqly8VTIlw=";
+const SCRIPT_HASH = "sha256-1D5dEbece1kOUggg4DOtYPE6+rKX6ThtHUc0HU71YH4=";
 const STYLE_HASH = "sha256-Sf+Ot0Z6dIDmWN+M8Ef6bGkFPxXlMVtSIPGnEulcSlc=";
 
 const CONTENT_SECURITY_POLICY = [
@@ -517,7 +538,7 @@ async function poster(request, bucket, key) {
 const REPORT_FIELDS = ["plays", "watchedSeconds", "listenedSeconds", "loops"];
 
 function parsedReport(bytes) {
-	if (bytes.byteLength > 1024) return null;
+	if (bytes.byteLength > REPORT_LIMIT_BYTES) return null;
 	let report;
 	try {
 		report = JSON.parse(new TextDecoder().decode(bytes));
@@ -531,8 +552,8 @@ function parsedReport(bytes) {
 		Number.isInteger(report.plays) &&
 		Number.isInteger(report.loops) &&
 		report.plays <= 1 &&
-		report.watchedSeconds + report.listenedSeconds <= 120 &&
-		report.loops <= 120;
+		report.watchedSeconds + report.listenedSeconds <= REPORT_LIMITS.seconds &&
+		report.loops <= REPORT_LIMITS.loops;
 	return fits ? report : null;
 }
 
@@ -575,8 +596,22 @@ async function addReport(bucket, key, report) {
 	}
 }
 
+async function reportBody(request) {
+	const reader = request.body?.getReader();
+	const chunks = [];
+	let lengthBytes = 0;
+	while (reader && lengthBytes <= REPORT_LIMIT_BYTES) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		chunks.push(value);
+		lengthBytes += value.byteLength;
+	}
+	if (lengthBytes > REPORT_LIMIT_BYTES) await reader.cancel();
+	return new Blob(chunks).arrayBuffer();
+}
+
 async function takeReport(request, bucket, token) {
-	const report = parsedReport(await request.arrayBuffer());
+	const report = parsedReport(await reportBody(request));
 	if (!report || !(await liveRecord(bucket, token))) return deadPage(request);
 	await addReport(bucket, `counts/${token}`, report);
 	return respond(request, null, 204, {});

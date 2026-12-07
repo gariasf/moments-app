@@ -28,8 +28,8 @@
 		<div id="stage"></div>
 		<iframe id="app" title="Moments"></iframe>
 		<script type="module">
-			const params = new URLSearchParams(location.search);
-			const title = `${params.get("prefix")}-${params.get("engine")}`;
+			const parameters = new URLSearchParams(location.search);
+			const title = `${parameters.get("prefix")}-${parameters.get("engine")}`;
 			const momentFile = `/api/moments/${encodeURIComponent(title)}/file`;
 			const status = document.getElementById("status");
 			const stage = document.getElementById("stage");
@@ -129,16 +129,16 @@
 			let answered;
 			let reference;
 			const appFetch = app.contentWindow.fetch;
-			app.contentWindow.fetch = async (url, init) => {
-				if (init?.method === "POST" && String(url).endsWith("/retrim")) {
-					asked = JSON.parse(init.body);
+			app.contentWindow.fetch = async (url, request) => {
+				if (request?.method === "POST" && String(url).endsWith("/retrim")) {
+					asked = JSON.parse(request.body);
 					const offsetSeconds = asked.start - opening.start;
 					reference = { picked: await frameAt(`${momentFile}?before`, offsetSeconds), oldFirst: await frameAt(`${momentFile}?before`, 0) };
-					const response = await appFetch(url, init);
+					const response = await appFetch(url, request);
 					answered = response.status;
 					return response;
 				}
-				return appFetch(url, init);
+				return appFetch(url, request);
 			};
 
 			const openedStill = pressedStill().textContent;

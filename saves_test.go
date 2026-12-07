@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"net"
@@ -16,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,20 +31,14 @@ func TestSaveCutsTheMarkedMoment(t *testing.T) {
 	if err := os.WriteFile(subtitles, []byte("1\n00:00:01,000 --> 00:00:03,000\nHello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Keyframes 10 s apart, as most Sources in Home have them, and B-frames,
-	// which show out of their decode order. The Matroska Source starts 10 s
-	// in, as some remuxes do. x265's open GOP gives keyframes leading frames,
-	// decoded after them but shown before. AV1 has no B-frames. The tracks'
-	// default is the first, and the second, AC-3, is chosen. The silent MP4 has
-	// a camera's timecode.
 	every10s := []string{"-t", "25", "-g", "240", "-keyint_min", "240", "-sc_threshold", "0"}
 	h264 := slices.Concat(every10s, []string{"-c:v", "libx264", "-bf", "3"})
 	sources := map[string]struct {
 		args       []string
-		start, end float64 // the marks, in the Source's own time, off its keyframes and clean ends
-		audio      any     // the audio track chosen, counted from 0, or nil for the default
-		carries    string  // the Moment's streams, as carried describes them
-		copies     bool    // the Source's own audio packets
+		start, end float64
+		audio      any
+		carries    string
+		copies     bool
 	}{
 		"Downloads/Movies/Late (2024)/Late.mkv": {slices.Concat(h264, []string{"-c:a", "aac", "-output_ts_offset", "10"}), 23.7, 31.3, nil, "avc1 8, mp4a mono", true},
 		"Downloads/Movies/Clip (2024)/Clip.mp4": {slices.Concat(h264, []string{"-c:a", "aac"}), 13.7, 21.3, nil, "avc1 8, mp4a mono", true},
@@ -67,12 +61,10 @@ func TestSaveCutsTheMarkedMoment(t *testing.T) {
 
 	for name, want := range sources {
 		src, moment := filepath.Join(home, name), filepath.Join(home, "Moments", filepath.Base(name)+".mp4")
-		// The keyframe at or before the start, and the clean end at or before the end.
 		start, end := atOrBefore(keyframeTimes(t, src), want.start), atOrBefore(cleanEnds(t, src), want.end)
 		if got := firstPacket(t, moment); got != "0.000000,K__" {
 			t.Errorf("%s: the Moment's first video packet is %s, want a keyframe at 0: 0.000000,K__", name, got)
 		}
-		// Every frame from the start through the end shows, at its time from the start.
 		var wantShown []float64
 		for _, pts := range between(packetTimes(t, src, "V"), start, end) {
 			wantShown = append(wantShown, pts-start)
@@ -86,9 +78,6 @@ func TestSaveCutsTheMarkedMoment(t *testing.T) {
 		if !run(packetHashes(t, moment, "V"), packetHashes(t, src, "V")) {
 			t.Errorf("%s: the Moment's video packets aren't the Source's own", name)
 		}
-		// Copied, the audio's packets are the Source's own, the first at its time
-		// there from the start. These copy the default track, the first, which
-		// decodedTimes reads.
 		if want.copies {
 			hashes, copied := packetHashes(t, src, fmt.Sprint("a:", chosen(want.audio))), packetHashes(t, moment, "a")
 			if !run(copied, hashes) {
@@ -100,7 +89,6 @@ func TestSaveCutsTheMarkedMoment(t *testing.T) {
 		if boxes := boxTypes(readFile(t, moment)); slices.Index(boxes, "moov") > slices.Index(boxes, "mdat") {
 			t.Errorf("%s: the Moment's boxes are %s, want its index, the moov, before its media", name, strings.Join(boxes, " "))
 		}
-		// Within an AAC frame of 1,024 samples at 48 kHz.
 		if video, audio := streamEnd(t, moment, "V"), streamEnd(t, moment, "a"); strings.Contains(want.carries, ", ") && math.Abs(audio-video) > 1024.0/48000 {
 			t.Errorf("%s: the Moment's audio ends at %v s, want within an AAC frame of its video's end, %v s", name, audio, video)
 		}
@@ -109,23 +97,17 @@ func TestSaveCutsTheMarkedMoment(t *testing.T) {
 
 func TestSaveNamesTheMomentAfterItsTitle(t *testing.T) {
 	home, _ := newHome(t)
-	// Keyframes 2 s apart, so a start at 2.5 s is on the one at 2 s. It's the
-	// one video in its movie folder, which names it.
 	clip(t, filepath.Join(home, "Downloads/Movies/Clip (2024)/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac")
 	srv := serve(t, home)
 	moments := filepath.Join(home, "Moments")
-	before := names(t, moments) // a Moment of Tears of Steel (newHome)
+	before := names(t, moments)
 
-	long := strings.Repeat("Ö", 200) // 400 bytes, past the 255 of a file's name
+	long := strings.Repeat("Ö", 200)
 	for _, title := range []string{"AC/DC\tLive", "..Hidden", "", " . ", "Same", "Same", "Same", "Tears of Steel (2012)", long, long} {
 		postSave(t, srv, map[string]any{"path": "Downloads/Movies/Clip (2024)/Clip.mkv", "start": 2.5, "end": 3.5, "title": title})
 	}
 	waitForSaves(t, srv)
 
-	// / replaced and a tab a space; leading dots and spaces dropped; an empty
-	// title, or one that's empty without them, the Source's name and the start;
-	// a long one cut to fit, between characters, with room for " (2)" on a
-	// clash.
 	want := append(before, "AC⧸DC Live.mp4", "Hidden.mp4", "Clip (2024) · 0:02.mp4", "Clip (2024) · 0:02 (2).mp4",
 		"Same.mp4", "Same (2).mp4", "Same (3).mp4", "Tears of Steel (2012) (2).mp4",
 		strings.Repeat("Ö", 125)+".mp4", strings.Repeat("Ö", 123)+" (2).mp4")
@@ -137,10 +119,6 @@ func TestSaveNamesTheMomentAfterItsTitle(t *testing.T) {
 
 func TestSaveRemembersWhereTheMomentCameFrom(t *testing.T) {
 	home, _ := newHome(t)
-	// Keyframes 2 s apart, and B-frames. A release, the one video in its movie
-	// folder, which names it, with a title and a comment, and two audio tracks,
-	// the second the default; a phone's video, with the phone's creation time
-	// and location; a screen recording, with no sound.
 	every2s := []string{"-t", "6", "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0"}
 	clip(t, filepath.Join(home, "Downloads/Movies/Clip (2024)/Clip.mkv"), slices.Concat(every2s, []string{"-map", "0:v", "-map", "1:a", "-map", "1:a",
 		"-c:a", "aac", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=spa", "-disposition:a:0", "0", "-disposition:a:1", "default",
@@ -150,12 +128,9 @@ func TestSaveRemembersWhereTheMomentCameFrom(t *testing.T) {
 	clip(t, filepath.Join(home, "Videos/Screen.mp4"), slices.Concat(every2s, []string{"-an"})...)
 	srv := serve(t, home)
 	saves := []struct {
-		path  string
-		audio any // the audio track chosen, counted from 0, or nil for the default
-		title string
-		// What the Moment reads back: its Source's name, the audio track it
-		// carries, counted from 0, and that track's language, where the Source
-		// tags it.
+		path                  string
+		audio                 any
+		title                 string
 		name, track, language string
 	}{
 		{"Downloads/Movies/Clip (2024)/Clip.mkv", 0, "English", "Clip (2024)", "0", "eng"},
@@ -178,16 +153,12 @@ func TestSaveRemembersWhereTheMomentCameFrom(t *testing.T) {
 		if err != nil || created.Before(before.Truncate(time.Second)) || created.After(after) {
 			t.Errorf("%s: the Moment's creation_time is %q, want the Save's time, from %v through %v", s.title, tags["creation_time"], before, after)
 		}
-		// The keyframe at or before the start, and the end of the clean end's
-		// frame at or before the end: when the next frame shows.
 		frames, end := packetTimes(t, src, "V"), atOrBefore(cleanEnds(t, src), 3.5)
 		for key, want := range map[string]float64{"moments.start": atOrBefore(keyframeTimes(t, src), 2.5), "moments.end": frames[slices.Index(frames, end)+1]} {
 			if got, err := strconv.ParseFloat(tags[key], 64); err != nil || math.Abs(got-want) > 0.001 {
 				t.Errorf("%s: the Moment's %s is %q, want %v", s.title, key, tags[key], want)
 			}
 		}
-		// Besides those, only the muxer's own tags, its brands and FFmpeg's
-		// name: no title, and nothing of the Source's.
 		for _, key := range []string{"creation_time", "moments.start", "moments.end", "major_brand", "minor_version", "compatible_brands", "encoder"} {
 			delete(tags, key)
 		}
@@ -206,8 +177,6 @@ func TestSaveRemembersWhereTheMomentCameFrom(t *testing.T) {
 
 func TestSaveKeepsTheSourcesRotation(t *testing.T) {
 	home, _ := newHome(t)
-	// A phone's video, filmed upright: its frames lie on their side, and its
-	// display matrix turns them a quarter.
 	plain := filepath.Join(t.TempDir(), "plain.mov")
 	clip(t, plain, "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
 	ffmpeg(t, "-display_rotation", "90", "-i", plain, "-c", "copy", filepath.Join(home, "Videos/Upright.mov"))
@@ -250,7 +219,6 @@ func TestSaveGivesHEVCAsHvc1WithItsParameterSets(t *testing.T) {
 
 func TestSaveKeepsHDR10sBoxes(t *testing.T) {
 	home, _ := newHome(t)
-	// A second encode lifts HDR10's metadata from the stream into the container.
 	inStream := filepath.Join(t.TempDir(), "in-stream.mkv")
 	clip(t, inStream, "-t", "4", "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params",
 		"log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"+
@@ -275,7 +243,6 @@ func TestSaveKeepsHDR10sBoxes(t *testing.T) {
 func TestSaveCopies24BitFLAC(t *testing.T) {
 	home, _ := newHome(t)
 	clip(t, filepath.Join(home, "Videos/FLAC.mkv"), "-t", "4", "-c:v", "libx264", "-c:a", "flac", "-sample_fmt", "s32")
-	// Apple's decoder refuses a frame larger than STREAMINFO's largest, which some releases understate.
 	understateLargestFrame(t, filepath.Join(home, "Videos/FLAC.mkv"))
 	srv := serve(t, home)
 
@@ -361,7 +328,6 @@ func hvcCUnitTypes(t *testing.T, file string) []int {
 
 func TestSaveWritesADotfileUntilTheMomentIsWhole(t *testing.T) {
 	home, _ := newHome(t)
-	// A minute of AC-3, which a Save converts, so that it takes a while.
 	short, long := filepath.Join(t.TempDir(), "short.mkv"), filepath.Join(home, "Videos/Long.mkv")
 	clip(t, short, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "ac3")
 	ffmpeg(t, "-stream_loop", "29", "-i", short, "-c", "copy", long)
@@ -370,7 +336,6 @@ func TestSaveWritesADotfileUntilTheMomentIsWhole(t *testing.T) {
 	before := names(t, moments)
 
 	postSave(t, srv, map[string]any{"path": "Videos/Long.mkv", "start": 0, "end": 59, "title": "Long"})
-	// What the Moments folder holds besides what it held, as often as it's read.
 	dotfile := false
 	for wait := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
 		added := slices.DeleteFunc(names(t, moments), func(name string) bool { return slices.Contains(before, name) })
@@ -431,15 +396,46 @@ func TestASaveThatFailsItsCheckLeavesNoFile(t *testing.T) {
 	if got := names(t, moments); !slices.Equal(got, before) {
 		t.Errorf("the Moments folder holds %q, want only what it held, %q", got, before)
 	}
-	if code := askSave(t, srv, http.MethodDelete, failed.ID, ""); code != http.StatusNoContent {
+	if code, _ := askSave(t, srv, http.MethodDelete, failed.ID, ""); code != http.StatusNoContent {
 		t.Errorf("DELETE the failed Save: %d, want %d", code, http.StatusNoContent)
 	}
 	if got := listSaves(t, srv); len(got) != 0 {
 		t.Errorf("after Dismiss, the server lists %+v, want no Saves", got)
 	}
-	if code := askSave(t, srv, http.MethodDelete, failed.ID, ""); code != http.StatusNotFound {
+	if code, _ := askSave(t, srv, http.MethodDelete, failed.ID, ""); code != http.StatusNotFound {
 		t.Errorf("DELETE a dismissed Save: %d, want %d", code, http.StatusNotFound)
 	}
+}
+
+func TestASaveThatPanicsFailsAndTheNextIsMade(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
+	var panicked atomic.Bool
+	t.Cleanup(func() { checkSave = checkMoment })
+	checkSave = func(checkContext context.Context, file string, lastFrame, frameLength float64) error {
+		if panicked.CompareAndSwap(false, true) {
+			panic("the check broke")
+		}
+		return checkMoment(checkContext, file, lastFrame, frameLength)
+	}
+	server := serve(t, home)
+	moments := filepath.Join(home, "Moments")
+	before := names(t, moments)
+
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 1, "end": 3, "title": "Panicked"})
+	failed := waitForFailure(t, server, "Panicked")
+
+	if want := "Save failed: the check broke"; failed.Error != want {
+		t.Errorf("the Save's error is %q, want %q", failed.Error, want)
+	}
+	if got := names(t, moments); !slices.Equal(got, before) {
+		t.Errorf("the Moments folder holds %q, want only what it held, %q", got, before)
+	}
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 1, "end": 3, "title": "After"})
+	eventually(t, "the Save After to be made", func() ([]string, bool) {
+		current := names(t, moments)
+		return current, slices.Contains(current, "After.mp4")
+	})
 }
 
 func TestAVP9SaveWithoutAGPUFailsWithTheEncodersError(t *testing.T) {
@@ -480,8 +476,8 @@ func TestRetryRunsTheSameSaveAgainAtTheBackOfTheLine(t *testing.T) {
 	postSave(t, srv, second)
 	waiting := listSaves(t, srv)[1]
 
-	if code := askSave(t, srv, http.MethodPost, failed.ID, "/retry"); code != http.StatusOK {
-		t.Fatalf("POST retry of the failed Save: %d, want %d", code, http.StatusOK)
+	if code, retried := askSave(t, srv, http.MethodPost, failed.ID, "/retry"); code != http.StatusOK || retried.ID != failed.ID || retried.State != "waiting" || retried.Start != 2.5 || retried.End != 3.5 {
+		t.Fatalf("POST retry of the failed Save: %d %+v, want %d and the Save waiting, with its id and its marks", code, retried, http.StatusOK)
 	}
 	var line []string
 	for _, s := range listSaves(t, srv) {
@@ -490,10 +486,10 @@ func TestRetryRunsTheSameSaveAgainAtTheBackOfTheLine(t *testing.T) {
 	if want := []string{"Slow saving", "Second waiting", "First waiting"}; !slices.Equal(line, want) {
 		t.Errorf("after Retry, the server lists %q, want %q", line, want)
 	}
-	if code := askSave(t, srv, http.MethodPost, waiting.ID, "/retry"); code != http.StatusConflict {
+	if code, _ := askSave(t, srv, http.MethodPost, waiting.ID, "/retry"); code != http.StatusConflict {
 		t.Errorf("POST retry of a waiting Save: %d, want %d", code, http.StatusConflict)
 	}
-	if code := askSave(t, srv, http.MethodDelete, waiting.ID, ""); code != http.StatusConflict {
+	if code, _ := askSave(t, srv, http.MethodDelete, waiting.ID, ""); code != http.StatusConflict {
 		t.Errorf("DELETE a waiting Save: %d, want %d", code, http.StatusConflict)
 	}
 	waitForSaves(t, srv)
@@ -506,23 +502,87 @@ func TestRetryRunsTheSameSaveAgainAtTheBackOfTheLine(t *testing.T) {
 	}
 }
 
+func TestRefusesASaveThatIsntJSONOrWhoseMarksSourceOrAudioTrackAreWrong(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "1", "-c:v", "libx264", "-c:a", "aac")
+	server := serve(t, home)
+
+	for body, want := range map[string]int{
+		``:         http.StatusBadRequest,
+		`not JSON`: http.StatusBadRequest,
+		`{"path":"Videos/Clip.mkv","start":1,"end":0}`:            http.StatusBadRequest,
+		`{"path":"Videos/Missing.mkv","start":0,"end":1}`:         http.StatusNotFound,
+		`{"path":"Videos/Clip.mkv","start":0,"end":1,"audio":-1}`: http.StatusBadRequest,
+		`{"path":"Videos/Clip.mkv","start":0,"end":1,"audio":1}`:  http.StatusBadRequest,
+	} {
+		if got, _ := ask(t, server, http.MethodPost, "/api/saves", body); got != want {
+			t.Errorf("POST /api/saves `%s`: %d, want %d", body, got, want)
+		}
+	}
+}
+
+func TestRefusesASaveOfASourceWithNoVideoAsTheStreamDoes(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Song.mp4"), "-t", "1", "-vn", "-c:a", "aac")
+	server := serve(t, home)
+
+	statusCode, why := ask(t, server, http.MethodPost, "/api/saves", `{"path":"Videos/Song.mp4","start":0,"end":1}`)
+	if want := "The Trimmer can't play this Source: it has no video.\n"; statusCode != http.StatusUnprocessableEntity || why != want {
+		t.Errorf("POST /api/saves of a Source with no video: %d %q, want %d %q", statusCode, why, http.StatusUnprocessableEntity, want)
+	}
+	if listed := listSaves(t, server); len(listed) != 0 {
+		t.Errorf("GET /api/saves lists %+v, want no Save", listed)
+	}
+}
+
+func TestASaveOfASourceThatWontOpenIsNotFoundWhateverTheReason(t *testing.T) {
+	home, _ := newHome(t)
+	server := serve(t, home)
+
+	for _, sourcePath := range []string{"Downloads/Movies/Escape/Tears.of.Steel.2012.Remux.mkv", "Videos/Holiday.MOV/Inside.mkv"} {
+		body := `{"path":"` + sourcePath + `","start":0,"end":1}`
+		if got, _ := ask(t, server, http.MethodPost, "/api/saves", body); got != http.StatusNotFound {
+			t.Errorf("POST /api/saves `%s`: %d, want %d", body, got, http.StatusNotFound)
+		}
+	}
+}
+
+func TestRefusesASaveOfMoreThanOneMiB(t *testing.T) {
+	server := serve(t, emptyLibrary(t))
+
+	oversized := `{"path":"Videos/Missing.mkv","start":0,"end":1,"title":"` + strings.Repeat("a", 1<<20) + `"}`
+	if got, _ := ask(t, server, http.MethodPost, "/api/saves", oversized); got != http.StatusRequestEntityTooLarge {
+		t.Errorf("POST /api/saves of more than 1 MiB: %d, want %d", got, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func TestASaveIDThatIsntANumberIsRefusedAndRetryOfAnUnknownSaveIsNotFound(t *testing.T) {
+	server := serve(t, emptyLibrary(t))
+
+	for method, route := range map[string]string{http.MethodPost: "/api/saves/first/retry", http.MethodDelete: "/api/saves/first"} {
+		if got, _ := ask(t, server, method, route, ""); got != http.StatusBadRequest {
+			t.Errorf("%s %s: %d, want %d", method, route, got, http.StatusBadRequest)
+		}
+	}
+	if got, _ := askSave(t, server, http.MethodPost, 1, "/retry"); got != http.StatusNotFound {
+		t.Errorf("POST retry of a Save never asked for: %d, want %d", got, http.StatusNotFound)
+	}
+}
+
 func TestTheServerSaysHowEachSaveIsGoing(t *testing.T) {
 	home, _ := newHome(t)
 	slowSource(t, home)
 	clip(t, filepath.Join(home, "Videos/Gone.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
-	srv := serve(t, home)
+	server := serve(t, home)
 
-	postSave(t, srv, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
-	postSave(t, srv, map[string]any{"path": "Videos/Gone.mkv", "start": 1, "end": 3, "title": "Gone"})
-	if err := os.Remove(filepath.Join(home, "Videos/Gone.mkv")); err != nil {
-		t.Fatal(err)
+	postSave(t, server, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
+	postSave(t, server, map[string]any{"path": "Videos/Gone.mkv", "start": 1, "end": 3, "title": "Gone"})
+	if failure := os.Remove(filepath.Join(home, "Videos/Gone.mkv")); failure != nil {
+		t.Fatal(failure)
 	}
 	said := map[string][]string{}
-	for wait := time.Now().Add(time.Minute); !slices.Contains(said["Gone"], "failed"); time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(wait) {
-			t.Fatalf("after a minute, the list has said %q", said)
-		}
-		for _, listed := range listSaves(t, srv) {
+	eventually(t, "the list to say Gone failed", func() (map[string][]string, bool) {
+		for _, listed := range listSaves(t, server) {
 			state := listed.State
 			if state == "saving" {
 				state += fmt.Sprintf(" %d%%", listed.Percent)
@@ -531,7 +591,8 @@ func TestTheServerSaysHowEachSaveIsGoing(t *testing.T) {
 				said[listed.Title] = append(history, state)
 			}
 		}
-	}
+		return said, slices.Contains(said["Gone"], "failed")
+	})
 
 	if gone := said["Gone"]; gone[0] != "waiting" {
 		t.Errorf("the list said of the Save behind the slow one %q, want waiting first", gone)
@@ -539,7 +600,7 @@ func TestTheServerSaysHowEachSaveIsGoing(t *testing.T) {
 	var percents []int
 	for _, state := range said["Slow"] {
 		var percent int
-		if _, err := fmt.Sscanf(state, "saving %d%%", &percent); err == nil {
+		if _, failure := fmt.Sscanf(state, "saving %d%%", &percent); failure == nil {
 			percents = append(percents, percent)
 		}
 	}
@@ -564,6 +625,57 @@ func TestTheServerNamesEachSavesSource(t *testing.T) {
 	}
 	if want := map[string]string{"Slow": "Slow", "Movie": "Tears of Steel (2012)"}; !maps.Equal(named, want) {
 		t.Errorf("the list named the Saves' Sources %q, want %q", named, want)
+	}
+}
+
+func TestASavePostedWithARetrimsFieldsIsAPlainSaveBesideTheMomentItNames(t *testing.T) {
+	home, _ := newHome(t)
+	slowSource(t, home)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
+	server := serve(t, home)
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 1, "end": 3, "title": "Named"})
+	waitForSaves(t, server)
+	named := filepath.Join(home, "Moments/Named.mp4")
+	before := readFile(t, named)
+	info, statError := os.Stat(named)
+	if statError != nil {
+		t.Fatal(statError)
+	}
+	var library []libraryMoment
+	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
+	identity := library[slices.IndexFunc(library, func(listed libraryMoment) bool { return listed.Title == "Named" })].Identity
+
+	postSave(t, server, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 2, "end": 3, "audio": 0, "title": "Beside",
+		"replaces": identity, "inode": info.Sys().(*syscall.Stat_t).Ino, "percent": 50})
+	listedSaves := listSaves(t, server)
+	var kept []listedSave
+	readJSON(t, readFile(t, filepath.Join(appData(home), "saves.json")), &kept)
+	isBeside := func(each listedSave) bool { return each.Title == "Beside" }
+
+	keptIndex := slices.IndexFunc(kept, isBeside)
+	if keptIndex < 0 {
+		t.Fatalf("saves.json keeps %+v, want a Save titled Beside", kept)
+	}
+	firstTrack := 0
+	plain := listedSave{ID: kept[keptIndex].ID, Path: "Videos/Clip.mkv", Start: 2, End: 3, Audio: &firstTrack, Title: "Beside", State: "waiting"}
+	if !reflect.DeepEqual(kept[keptIndex], plain) {
+		t.Errorf("saves.json keeps the Save as %+v, want a plain Save, %+v", kept[keptIndex], plain)
+	}
+	listedIndex := slices.IndexFunc(listedSaves, isBeside)
+	if listedIndex < 0 {
+		t.Fatalf("the server lists %+v, want a Save titled Beside", listedSaves)
+	}
+	plain.SourceName = "Clip"
+	if !reflect.DeepEqual(listedSaves[listedIndex], plain) {
+		t.Errorf("the server lists the Save as %+v, want a plain Save, %+v", listedSaves[listedIndex], plain)
+	}
+	waitForSaves(t, server)
+	if got, want := names(t, filepath.Join(home, "Moments")), []string{"Beside.mp4", "Named.mp4", "Slow.mp4", "Tears of Steel (2012).mp4"}; !slices.Equal(got, want) {
+		t.Errorf("the Moments folder holds %q, want %q", got, want)
+	}
+	if !bytes.Equal(readFile(t, named), before) {
+		t.Error("the Moment the Save named changed, want it as it was, byte for byte")
 	}
 }
 
@@ -612,90 +724,74 @@ func failChecks(t *testing.T) *atomic.Bool {
 }
 
 type listedSave struct {
-	ID                              int
-	Title, SourceName, State, Error string
-	Replaces                        string
-	Percent                         int
+	ID         int     `json:"id"`
+	Path       string  `json:"path"`
+	Start      float64 `json:"start"`
+	End        float64 `json:"end"`
+	Audio      *int    `json:"audio,omitempty"`
+	Title      string  `json:"title"`
+	State      string  `json:"state"`
+	Error      string  `json:"error,omitempty"`
+	Percent    int     `json:"percent,omitempty"`
+	Replaces   string  `json:"replaces,omitempty"`
+	Inode      uint64  `json:"inode,omitempty"`
+	SourceName string  `json:"sourceName"`
 }
 
 func listSaves(t *testing.T, srv *httptest.Server) []listedSave {
 	t.Helper()
 	var saves []listedSave
-	if err := json.Unmarshal([]byte(get(t, srv.URL+"/api/saves", "application/json")), &saves); err != nil {
-		t.Fatal(err)
-	}
+	readJSON(t, []byte(get(t, srv.URL+"/api/saves", "application/json")), &saves)
 	return saves
 }
 
-func waitForFailure(t *testing.T, srv *httptest.Server, title string) listedSave {
+func waitForFailure(t *testing.T, server *httptest.Server, title string) listedSave {
 	t.Helper()
-	for wait := time.Now().Add(time.Minute); time.Now().Before(wait); time.Sleep(20 * time.Millisecond) {
-		for _, listed := range listSaves(t, srv) {
-			if listed.Title == title && listed.State == "failed" {
-				return listed
-			}
-		}
-	}
-	t.Fatalf("the Save %q hasn't failed after a minute: %+v", title, listSaves(t, srv))
-	return listedSave{}
+	failed := func(listed listedSave) bool { return listed.Title == title && listed.State == "failed" }
+	listedSaves := eventually(t, "the Save "+title+" to fail", func() ([]listedSave, bool) {
+		current := listSaves(t, server)
+		return current, slices.ContainsFunc(current, failed)
+	})
+	return listedSaves[slices.IndexFunc(listedSaves, failed)]
 }
 
-func askSave(t *testing.T, srv *httptest.Server, method string, id int, path string) int {
+func askSave(t *testing.T, server *httptest.Server, method string, id int, path string) (int, listedSave) {
 	t.Helper()
-	request, err := http.NewRequest(method, fmt.Sprintf("%s/api/saves/%d%s", srv.URL, id, path), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	return response.StatusCode
+	statusCode, answer := ask(t, server, method, fmt.Sprintf("/api/saves/%d%s", id, path), "")
+	var answered listedSave
+	readAnswer(t, statusCode, answer, &answered)
+	return statusCode, answered
 }
 
-// postSave asks the server for the Save s, as the Trimmer's Save does.
-func postSave(t *testing.T, srv *httptest.Server, s map[string]any) {
+func postSave(t *testing.T, server *httptest.Server, wanted map[string]any) {
 	t.Helper()
-	body, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
+	body, failure := json.Marshal(wanted)
+	if failure != nil {
+		t.Fatal(failure)
 	}
-	res, err := http.Post(srv.URL+"/api/saves", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	statusCode, answer := ask(t, server, http.MethodPost, "/api/saves", string(body))
+	if statusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/saves %s: %d: %s", body, statusCode, answer)
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusAccepted {
-		why, _ := io.ReadAll(res.Body)
-		t.Fatalf("POST /api/saves %s: %s: %s", body, res.Status, why)
+	var asked, added listedSave
+	readJSON(t, body, &asked)
+	readJSON(t, []byte(answer), &added)
+	if added.ID == 0 || added.State != "waiting" || added.Start != asked.Start || added.End != asked.End {
+		t.Fatalf("POST /api/saves %s answers %+v, want the Save waiting, with an id and its marks", body, added)
 	}
 }
 
-// waitForSaves waits until the server has no Save on its way, as the page
-// polls for them, and fails on one that failed.
-func waitForSaves(t *testing.T, srv *httptest.Server) {
+func waitForSaves(t *testing.T, server *httptest.Server) {
 	t.Helper()
-	for wait := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
-		var saves []struct{ Title, State, Error string }
-		if err := json.Unmarshal([]byte(get(t, srv.URL+"/api/saves", "application/json")), &saves); err != nil {
-			t.Fatal(err)
+	eventually(t, "no Save on its way", func() ([]listedSave, bool) {
+		current := listSaves(t, server)
+		if failed := slices.IndexFunc(current, func(listed listedSave) bool { return listed.State == "failed" }); failed >= 0 {
+			t.Fatalf("the Save %q failed: %s", current[failed].Title, current[failed].Error)
 		}
-		if len(saves) == 0 {
-			return
-		}
-		for _, s := range saves {
-			if s.State == "failed" {
-				t.Fatalf("the Save %q failed: %s", s.Title, s.Error)
-			}
-		}
-		if time.Now().After(wait) {
-			t.Fatalf("Saves still on their way after a minute: %+v", saves)
-		}
-	}
+		return current, len(current) == 0
+	})
 }
 
-// atOrBefore finds the latest of times at or before time, or else the first.
 func atOrBefore(times []float64, time float64) float64 {
 	latest := times[0]
 	for _, t := range times {
@@ -706,7 +802,6 @@ func atOrBefore(times []float64, time float64) float64 {
 	return latest
 }
 
-// chosen is the audio track chosen, or 0, the default in these Sources.
 func chosen(audio any) any {
 	if audio == nil {
 		return 0
@@ -714,8 +809,6 @@ func chosen(audio any) any {
 	return audio
 }
 
-// firstPacket reads the presentation time and flags of the first packet in
-// file's first video, as ffprobe writes them: "0.000000,K__".
 func firstPacket(t *testing.T, file string) string {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "V:0", "-read_intervals", "%+#1",
@@ -726,9 +819,6 @@ func firstPacket(t *testing.T, file string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// shownTimes reads the presentation times of the frames of file's first video
-// that show, in order: all but those an edit list keeps from showing, which
-// ffprobe flags D.
 func shownTimes(t *testing.T, file string) []float64 {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "V:0",
@@ -752,8 +842,6 @@ func shownTimes(t *testing.T, file string) []float64 {
 	return times
 }
 
-// streamEnd reads when file's first stream of the type ffprobe's spec selects
-// ends: the end of its last packet that shows.
 func streamEnd(t *testing.T, file, spec string) float64 {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", spec+":0",
@@ -774,8 +862,6 @@ func streamEnd(t *testing.T, file, spec string) float64 {
 	return end
 }
 
-// packetHashes hashes each packet of file's first stream of the type
-// ffprobe's spec selects ("V", "a", "a:1"), in decode order, as it is.
 func packetHashes(t *testing.T, file, spec string) []string {
 	t.Helper()
 	if !strings.Contains(spec, ":") {
@@ -785,8 +871,6 @@ func packetHashes(t *testing.T, file, spec string) []string {
 	if err != nil {
 		t.Fatalf("ffmpeg %s: %v", file, err)
 	}
-	// Each line has the stream, decode and presentation times, duration, size
-	// and hash, then any side data's.
 	var hashes []string
 	for line := range strings.Lines(string(out)) {
 		if !strings.HasPrefix(line, "#") {
@@ -796,7 +880,6 @@ func packetHashes(t *testing.T, file, spec string) []string {
 	return hashes
 }
 
-// formatTags reads the tags of file's container with ffprobe.
 func formatTags(t *testing.T, file string) map[string]string {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", file).Output()
@@ -812,8 +895,6 @@ func formatTags(t *testing.T, file string) map[string]string {
 	return probe.Format.Tags
 }
 
-// probed reads entries of file's stream that ffprobe's spec selects, as
-// ffprobe writes them: "90" for a quarter turn's stream_side_data=rotation.
 func probed(t *testing.T, file, spec, entries string) string {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", spec, "-show_entries", entries, "-of", "csv=p=0", file).Output()
@@ -823,7 +904,6 @@ func probed(t *testing.T, file, spec, entries string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// readFile reads file whole.
 func readFile(t *testing.T, file string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(file)
@@ -833,7 +913,6 @@ func readFile(t *testing.T, file string) []byte {
 	return b
 }
 
-// names lists the names in dir, in order.
 func names(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -847,7 +926,6 @@ func names(t *testing.T, dir string) []string {
 	return names
 }
 
-// run reports whether part is a run of whole, in order and unbroken.
 func run(part, whole []string) bool {
 	return len(part) > 0 && strings.Contains(" "+strings.Join(whole, " ")+" ", " "+strings.Join(part, " ")+" ")
 }
@@ -873,30 +951,29 @@ func TestSavesSurviveARestart(t *testing.T) {
 			home, _ := newHome(t)
 			slowSource(t, home)
 			clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
-			// Its index is whole and half its media gone, so its Save fails.
 			truncated := filepath.Join(home, "Videos/Truncated.mp4")
 			clip(t, truncated, "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac", "-movflags", "+faststart")
-			if err := os.Truncate(truncated, int64(len(readFile(t, truncated))/2)); err != nil {
-				t.Fatal(err)
+			if failure := os.Truncate(truncated, int64(len(readFile(t, truncated))/2)); failure != nil {
+				t.Fatal(failure)
 			}
 			moments := filepath.Join(home, "Moments")
 			before := names(t, moments)
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+			listener, failure := net.Listen("tcp", "127.0.0.1:0")
+			if failure != nil {
+				t.Fatal(failure)
 			}
 			address := listener.Addr().String()
 			listener.Close()
-			srv := &httptest.Server{URL: "http://" + address}
-			server := startServer(t, home, address)
+			server := &httptest.Server{URL: "http://" + address}
+			process := startServer(t, home, address)
 
-			postSave(t, srv, map[string]any{"path": "Videos/Truncated.mp4", "start": 1, "end": 3, "title": "Failed"})
-			postSave(t, srv, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
-			postSave(t, srv, map[string]any{"path": "Videos/Clip.mkv", "start": 1, "end": 3, "title": "Third"})
-			postSave(t, srv, map[string]any{"path": "Videos/Clip.mkv", "start": 2, "end": 3, "title": "Fourth"})
+			postSave(t, server, map[string]any{"path": "Videos/Truncated.mp4", "start": 1, "end": 3, "title": "Failed"})
+			postSave(t, server, map[string]any{"path": "Videos/Slow.mkv", "start": 0, "end": 59, "title": "Slow"})
+			postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 1, "end": 3, "title": "Third"})
+			postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 2, "end": 3, "title": "Fourth"})
 			var made []listedSave
 			for wait := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
-				made = listSaves(t, srv)
+				made = listSaves(t, server)
 				if len(made) == 4 && made[0].State == "failed" && made[1].State == "saving" && made[1].Percent > 0 {
 					break
 				}
@@ -904,13 +981,13 @@ func TestSavesSurviveARestart(t *testing.T) {
 					t.Fatalf("after a minute, the server lists %+v, want the first failed and the second saving", made)
 				}
 			}
-			stopServer(t, server, stop)
+			stopServer(t, process, stop)
 			if added := slices.DeleteFunc(names(t, moments), func(name string) bool { return slices.Contains(before, name) }); len(added) != 1 || !strings.HasPrefix(added[0], ".") {
 				t.Fatalf("stopped during the second Save, the Moments folder holds %q besides what it held, want its dotfile", added)
 			}
 			startServer(t, home, address)
 
-			restarted := listSaves(t, srv)
+			restarted := listSaves(t, server)
 			if len(restarted) != 4 {
 				t.Fatalf("after the restart, the server lists %+v, want the four Saves", restarted)
 			}
@@ -920,11 +997,10 @@ func TestSavesSurviveARestart(t *testing.T) {
 					t.Errorf("after the restart, Save %d is %+v, want %+v %s", i+1, got, made[i], want)
 				}
 			}
-			for wait := time.Now().Add(time.Minute); len(restarted) > 1; time.Sleep(20 * time.Millisecond) {
-				if restarted = listSaves(t, srv); time.Now().After(wait) {
-					t.Fatalf("after a minute, the server lists %+v, want the failed Save alone", restarted)
-				}
-			}
+			restarted = eventually(t, "the failed Save alone", func() ([]listedSave, bool) {
+				current := listSaves(t, server)
+				return current, len(current) <= 1
+			})
 			if restarted[0].ID != made[0].ID || restarted[0].State != "failed" {
 				t.Errorf("once the rest are done, the server lists %+v, want the failed one, %+v", restarted, made[0])
 			}
@@ -935,16 +1011,13 @@ func TestSavesSurviveARestart(t *testing.T) {
 	}
 }
 
-// startServer runs the server as its own process on home, with its app data
-// next to it as serve has it, at address, until it's stopped or the test ends.
-// It's in a process group of its own, as a container holds it.
 func startServer(t *testing.T, home, address string) *exec.Cmd {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := filepath.Join(home, "../data")
+	data := appData(home)
 	if err := os.MkdirAll(data, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -973,8 +1046,6 @@ func startServer(t *testing.T, home, address string) *exec.Cmd {
 	}
 }
 
-// stopServer sends the server signal, then, once it has ended, kills what it
-// started, as a container's end does.
 func stopServer(t *testing.T, server *exec.Cmd, signal syscall.Signal) {
 	t.Helper()
 	if server.ProcessState != nil {
@@ -989,7 +1060,7 @@ func stopServer(t *testing.T, server *exec.Cmd, signal syscall.Signal) {
 
 func TestUnreadableSavesAreSetAside(t *testing.T) {
 	home, _ := newHome(t)
-	data := filepath.Join(home, "../data")
+	data := appData(home)
 	if err := os.MkdirAll(data, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1003,5 +1074,68 @@ func TestUnreadableSavesAreSetAside(t *testing.T) {
 	}
 	if got := string(readFile(t, filepath.Join(data, "saves.json.unreadable"))); got != `[{"id":1,"pa` {
 		t.Errorf("saves.json.unreadable holds %q, want what saves.json held", got)
+	}
+}
+
+func TestSavesInTheSavesFileAreSavedOrStayFailedAfterAStart(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "6", "-c:v", "libx264", "-bf", "0", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+		"-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:a", "aac")
+	file := filepath.Join(appData(home), "saves.json")
+	if failure := os.MkdirAll(filepath.Dir(file), 0o755); failure != nil {
+		t.Fatal(failure)
+	}
+	kept := `[{"id":1764930000001,"path":"Videos/Clip.mkv","start":2.5,"end":3.5,"audio":1,"title":"Kept","state":"waiting"},` +
+		`{"id":1764930000002,"path":"Videos/Clip.mkv","start":0.5,"end":1.5,"title":"Interrupted","state":"saving","percent":60},` +
+		`{"id":1764930000003,"path":"Videos/Clip.mkv","start":2.5,"end":3.5,"title":"Failed","state":"failed","error":"Check failed: ends 1 frame after the mark","percent":94},` +
+		`{"id":1764930000004,"path":"Videos/Clip.mkv","start":0.5,"end":1.5,"audio":0,"title":"Gone","state":"waiting","replaces":"2026-01-02T03:04:05.000000Z","inode":12345}]`
+	if failure := os.WriteFile(file, []byte(kept), 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	server := serve(t, home)
+	waitForFailure(t, server, "Gone")
+
+	var library []libraryMoment
+	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
+	index := slices.IndexFunc(library, func(listed libraryMoment) bool { return listed.Title == "Kept" })
+	if index < 0 || !slices.ContainsFunc(library, func(listed libraryMoment) bool { return listed.Title == "Interrupted" }) {
+		t.Fatalf("the Library lists %+v, want the Moments of the Saves kept waiting and saving", library)
+	}
+	if listed := library[index]; listed.SourcePath != "Videos/Clip.mkv" || listed.Start != 2 || math.Abs(listed.End-85.0/24) > 0.001 || listed.AudioTrack == nil || *listed.AudioTrack != 1 {
+		t.Errorf("the Library lists the Moment as %+v, want it from Videos/Clip.mkv, 2 s to %v s, with the second audio track", listed, 85.0/24)
+	}
+	firstTrack := 0
+	want := []listedSave{
+		{ID: 1764930000003, Path: "Videos/Clip.mkv", Start: 2.5, End: 3.5, Title: "Failed", State: "failed", Error: "Check failed: ends 1 frame after the mark", Percent: 94},
+		{ID: 1764930000004, Path: "Videos/Clip.mkv", Start: 0.5, End: 1.5, Audio: &firstTrack, Title: "Gone", State: "failed", Error: "Open failed: the Moment re-trimmed is gone", Replaces: "2026-01-02T03:04:05.000000Z", Inode: 12345},
+	}
+	var rewritten []listedSave
+	readJSON(t, readFile(t, file), &rewritten)
+	if !reflect.DeepEqual(rewritten, want) {
+		t.Errorf("once started saves.json holds %s, want the failed Save as it was and the re-trim failed, its Moment gone", readFile(t, file))
+	}
+	for i := range want {
+		want[i].SourceName = "Clip"
+	}
+	if listed := listSaves(t, server); !reflect.DeepEqual(listed, want) {
+		t.Errorf("the server lists the Saves %+v, want those in saves.json, each with its Source's name", listed)
+	}
+}
+
+func TestAKeptSaveWithANegativeAudioTrackFails(t *testing.T) {
+	home, _ := newHome(t)
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-g", "48", "-c:a", "aac")
+	file := filepath.Join(appData(home), "saves.json")
+	if failure := os.MkdirAll(filepath.Dir(file), 0o755); failure != nil {
+		t.Fatal(failure)
+	}
+	kept := `[{"id":1764930000001,"path":"Videos/Clip.mkv","start":1,"end":3,"audio":-1,"title":"Negative","state":"waiting"}]`
+	if failure := os.WriteFile(file, []byte(kept), 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	server := serve(t, home)
+
+	if failed := waitForFailure(t, server, "Negative"); failed.Error != "Read failed: the audio track chosen is gone" {
+		t.Errorf("the Save's error is %q, want the track's, Read failed: the audio track chosen is gone", failed.Error)
 	}
 }

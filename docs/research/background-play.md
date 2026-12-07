@@ -6,9 +6,16 @@ screen: locking the phone or switching apps interrupts it, and only Picture-in-P
 Safari (hidden tab, minimised window) and Chrome on the Mac all keep an audible video
 playing, while a muted video is paused while hidden everywhere. WebKit classifies media by
 element tag, not file content: an `<audio>` element playing the very same MP4 counts as
-`Audio`, which iOS never restricts. So the way round is to hand the sound off to an
-`<audio>` element, unlocked by the play tap, when the page goes hidden, and hand back on
-return.
+`Audio`, which iOS never restricts. So the player hands the sound to an `<audio>` element
+on the same file, unlocked by the tap that opens it, once the browser has paused the video
+of a hidden page, and takes it back on return.
+
+**Status.** The research is of 2026-11-24 and came with pull request #198. *What the
+player does* and *Open questions* describe `web/src/MomentPlayer.tsx` at commit `8a6a7a3`
+(2026-11-27), after pull requests #218, #220 and #226. A finding marked as a comment was a
+comment in `web/src/MomentPlayer.tsx`, `worker/worker.js`, `web/checks/` or
+`umbrel/iphone/index.html`. The owner's iPhone check of 2026-11-27 is recorded on issue
+#197.
 
 Sources: WebKit `main` at
 [`0011bd428b18`](https://github.com/WebKit/WebKit/commit/0011bd428b18545ccec355cb51fceb6baf7ff27d)
@@ -134,6 +141,9 @@ The unlock is per element, so a second element must be touched during the play t
   ([HTMLVideoElement.idl](https://github.com/WebKit/WebKit/blob/0011bd428b18545ccec355cb51fceb6baf7ff27d/Source/WebCore/html/HTMLVideoElement.idl)),
   and AVKit auto-PiP needs the video playing and in fullscreen (or WebKit's internal
   standby) ([VideoPresentationInterfaceAVKitLegacy.mm#L871](https://github.com/WebKit/WebKit/blob/0011bd428b18545ccec355cb51fceb6baf7ff27d/Source/WebCore/platform/ios/VideoPresentationInterfaceAVKitLegacy.mm#L871-L874)).
+- WebKit answers no to `webkitSupportsPresentationMode` until the element has loaded a
+  file (a comment; pull request #220). So `offersPictureInPicture` asks the player's own
+  `<video>`, at its `loadedmetadata`.
 
 ## Media Session
 
@@ -155,6 +165,18 @@ The unlock is per element, so a second element must be touched during the play t
   ([MediaSessionManagerInterface.cpp#L546](https://github.com/WebKit/WebKit/blob/0011bd428b18545ccec355cb51fceb6baf7ff27d/Source/WebCore/platform/audio/MediaSessionManagerInterface.cpp#L537-L577)).
   Nothing re-interrupts it until the next background transition, so on paper the sound then
   continues; only a device can confirm.
+- WebKit sends every remote command to the page once it has any handler (a comment). The
+  player needs `pause`, so it sets `play` and `seekto` too.
+- WebKit's Now Playing prefers an unmuted `<video>`, paused or not, to the `<audio>` (a
+  comment). So the `<video>` is muted once its sound is handed on.
+
+## When iOS pauses the video
+
+- **On a lock, iOS may pause the video before the page hears it is hidden; on an app
+  switch, after** (comments). `hideWhile` in `web/checks/background.html` pauses the video
+  in each order, and `hideWhile` in `web/checks/share.js` as on a lock.
+- **A muted video that leaves the screen may be paused too** (a comment). The iPhone
+  check's `<video>` stays fixed in a corner of the screen for that reason.
 
 ## Chrome on the Mac
 
@@ -178,27 +200,73 @@ After 10 s hidden, a non-streaming audio+video file has its video track disabled
 (a) and (b) behave the same in WebKit, since the tag decides the type; (b) only saves
 bandwidth: an `<audio>` on the MP4 still downloads the interleaved video bytes.
 
-**Recommendation: (a), with Media Session on the `<audio>` element.** In the play tap,
-also `load()` the `<audio>` (same URL, `loop` matching) to unlock it. On
-`visibilitychange` to hidden, set `audio.currentTime = video.currentTime`, `audio.play()`,
-then `video.pause()` (otherwise the foreground transition auto-resumes the video and both
-sound). On visible, reverse: seek the video to the audio's time, play it, pause the audio.
-A Queue advances on the `<audio>`'s `ended` by setting its `src` and calling `play()`,
-inside the 10 s window and the 10 s process assertion. Add the PiP button for the app-switch
-case where the owner wants the picture. Move to (b) if downloads over cellular matter.
+**Recommended and taken: (a), with Media Session and a PiP button.** The owner decided for
+it on #197 (2026-11-26). As first recommended, and as #218 built it, the hand-off ran at
+every `visibilitychange` to hidden: seek the `<audio>` to the video's time, play it, pause
+the video. Desktop browsers keep a hidden tab's audible video playing, so there each tab
+switch paused, seeked and restarted it for nothing, with a gap (issue #224). Since #226
+the player hands off only once the browser has paused the video. (b) is still the move if
+downloads over cellular matter: #218 records that every Play fetches its file twice.
+
+## What the player does
+
+`MomentPlayer` holds a `<video>` and an `<audio>` on the same file, both with
+`preload="auto"`, and with `loop` when one Moment plays.
+
+- **In the tap that opens it**, it plays the `<video>` and calls `load()` on the
+  `<audio>`, which unlocks it.
+- **Hidden, the video is left playing.** `handOffSound` runs when the video pauses while
+  the page is hidden, other than at its end, or when the page hides within a second of
+  the video's pause (`LOCK_PAUSE_GRACE_MS`). It does nothing when the sound is off, in
+  PiP, on AirPlay, or after a pause the owner asked for through the media session while
+  the video still held the Moment: a media key on a hidden desktop tab, say.
+- **The hand-off.** The `<audio>` seeks to the video's time and plays, and the video is
+  paused and muted. The page's own pause keeps the video from restarting by itself on
+  return. If the `<audio>` refuses to play, the video takes the sound back.
+- **Shown again**, `followVisibility` unmutes the video, seeks it to the `<audio>`'s time
+  and plays it, or leaves it paused if the `<audio>` was, then pauses the `<audio>`.
+- **A Queue** moves on at the `ended` of whichever element holds the Moment, and plays the
+  next Moment on that element, inside the 10 s window and the 10 s process assertion.
+- **The lock screen** gets the title, the Source's name and the poster, with previous and
+  next in a Queue. `play`, `pause` and `seekto` go to whichever element holds the Moment.
+- **The share page** (`player` in `worker/worker.js`, pull requests #214 and #216) hands
+  off the same way, but still at every hide while its video plays with sound, and its
+  `<audio>` is loaded by the tap that turns the sound on.
+
+Relied on by: `handOffSound`, `followVisibility`, `offersPictureInPicture`. The background
+check pins it in WebKit and Chrome on the Mac: a video paused as on a lock or an app
+switch hands its sound on, the Moment loops, a Queue moves on, a video left playing is
+never paused, and the player comes back where it was. The share page check pins its page.
 
 ## Open questions
 
-Each needs the iPhone check (`umbrel/host-run.sh iphone`) on the installed iOS 27.x:
+The first five are closed, by the owner's iPhone check of 2026-11-27 in Safari (#197)
+unless a comment is named. That check ran #218's player; of #226's on the iPhone the owner
+said "seems OK" (#224).
 
-1. Does `visibilitychange` fire, and JS run, before the lock interruption pauses the
-   video, and is the gap audible?
-2. Does `audio.play()` from that handler succeed on lock and on app switch, on 27.2 and
-   on the 27.3 beta?
-3. Does the `<audio>` keep looping and advance a Queue for minutes while locked?
-4. Does a lock-screen play on an interrupted `<video>` (option c) keep sound going?
-5. Does the lock screen show artwork and next/previous for the `<audio>` element?
-6. Is the app used as a Home Screen web app? If so PiP is out (bug 303885) and background
-   audio needs a separate check there.
-7. Which iOS 27.x is on the phone? This doc assumes the latest release, 27.2. The Mac
-   runs macOS 27.2.1 with Safari 27.2 and Chrome 158.0.8127.89 (2026-11-24).
+1. *Does `visibilitychange` fire before the lock pauses the video, and is the gap
+   audible?* On a lock iOS may pause the video first, on an app switch after (comments);
+   the player takes both orders. The gap is under a second, audible, and accepted.
+2. *Does `audio.play()` succeed from that handler?* Yes. Which iOS the phone ran was not
+   recorded (question 7), so whether 27.3's rule was met is not known.
+3. *Does the `<audio>` keep looping and move a Queue on while locked?* Yes: a Moment
+   looped and a Queue moved on twice while hidden, for over a minute.
+4. *Does a lock-screen play on an interrupted `<video>` keep the sound going?* Not tried:
+   (a) made it unnecessary.
+5. *Artwork and next/previous on the lock screen?* It shows the poster and the title; next
+   and previous were not reported. On #218's player PiP worked only once the Moment had
+   gone full screen, since the top bar had no button (issue #219); since #220 the top
+   bar's button pops the Moment out, checked on the owner's iPhone on 2026-11-27.
+
+Still open. All but 9 need the iPhone check (`umbrel/host-run.sh iphone`):
+
+6. A Home Screen web app: PiP is out there (bug 303885), and its background sound has not
+   been checked.
+7. Which iOS 27.x the phone runs: the check did not record it. The Mac ran macOS 27.2.1
+   with Safari 27.2 and Chrome 158.0.8127.89 (2026-11-24).
+8. A lock while in PiP: iOS pauses the video and `handOffSound` does nothing in PiP, so on
+   paper the sound stops.
+9. Any pause the browser makes while the page is hidden hands the sound on, not only
+   iOS's: one for a lost audio route, say (raised on #224).
+10. Whether the lock screen still shows skip buttons for a single Moment, now that the
+    page has handlers but none for `seekforward` or `seekbackward` (raised on #224).

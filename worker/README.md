@@ -4,16 +4,30 @@
 
 ## The bucket's layout
 
-The Umbrel writes the first three; the Worker reads them by exact key and never lists the bucket.
+The Umbrel writes and removes all four. The Worker reads them by exact key and never lists the bucket, and the only one it writes is `counts/<token>`.
 
 | Key | Holds |
 |---|---|
 | `links/<token>` | a link's record, as in [`examples/record.json`](examples/record.json): the title, `expires` as an RFC 3339 instant or `null` for never, and `copy`, the share copy's name |
 | `copies/<copy>.mp4` | the share copy's video |
 | `copies/<copy>.jpg` | its poster |
-| `counts/<token>` | a link's counts, as in [`examples/counts.json`](examples/counts.json), written by the Worker |
+| `counts/<token>` | a link's counts, as in [`examples/counts.json`](examples/counts.json). The Worker adds each Viewer's report to them; the Umbrel reads them, puts back the counts it holds when it publishes a missing record again, and removes them once the link ends |
 
-A token and a share copy's name are 26 to 64 characters of `a` to `z` and `2` to `7`. The Worker's tests read the two examples, and the server's tests are to read them too once it writes the bucket, so a field renamed on one side fails the other.
+A token and a share copy's name are 26 to 64 characters of `a` to `z` and `2` to `7`. The Worker's tests and the server's both read the two examples, so a field renamed on one side fails the other.
+
+## The server's credential: `share.env`
+
+The server reads the bucket's credential from the file `share.env` in its app data folder, the one `MOMENTS_DATA` names, once as it starts. With no such file, sharing isn't set up and the server runs without it. The file holds one `NAME=value` a line, the value bare or in single or double quotes. It needs all five of these names, and ignores any other:
+
+| Name | Holds |
+|---|---|
+| `SHARE_R2_ENDPOINT` | the bucket's S3 endpoint at Cloudflare, `https://<account id>.r2.cloudflarestorage.com` |
+| `SHARE_BUCKET` | the bucket's name |
+| `SHARE_R2_ACCESS_KEY_ID` | the credential's key |
+| `SHARE_R2_SECRET_ACCESS_KEY` | the credential's secret |
+| `SHARE_HOSTNAME` | the hostname Share links are under |
+
+When a name is missing or empty, the server logs which, and sharing stays off. Neither the key nor the secret goes into a log, an error or a response.
 
 ## Tests
 

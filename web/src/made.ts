@@ -1,12 +1,12 @@
-export type ListedMoment = {
-	title: string;
-	created: string;
-	sourceName?: string;
-	sourcePath?: string;
-	identity?: string;
-};
+import type { Moment } from "./api.ts";
 
-export function madeIn(library: ListedMoment[], year: number) {
+export function madeIn(
+	library: Pick<
+		Moment,
+		"title" | "created" | "sourceName" | "sourcePath" | "identity"
+	>[],
+	year: number,
+) {
 	const savedThisYear = library.filter(
 		(moment) =>
 			moment.identity && new Date(moment.created).getFullYear() === year,

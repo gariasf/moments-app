@@ -9,17 +9,17 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # The server's tests run against the image's FFmpeg: Debian's, at the version every flag was verified on.
-    # The Dockerfile's test and last stages and web/checks/harness.mjs use the same Debian and FFmpeg; bump them all together.
     container: debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
     steps:
-      - name: Install FFmpeg
+      - name: Install FFmpeg, GCC and the C library headers
         env:
           DEBIAN_FRONTEND: noninteractive
-        run: apt-get update -qq && apt-get install -qq -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 >/dev/null
+        run: apt-get update -qq && apt-get install -qq -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 gcc=4:14.2.0-1 libc6-dev=2.41-12+deb13u5 >/dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Version pins
+        run: sh .github/check-pins.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.16.0
@@ -52,8 +52,8 @@ jobs:
         run: go vet ./...
       - name: gofmt
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
-      - name: go test
-        run: go test ./...
+      - name: go test -race
+        run: go test -race ./...
 
   image:
     runs-on: ubuntu-24.04
@@ -61,12 +61,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The build's log runs to hundreds of lines, so it shows only when the build fails.
       - name: Build image
         run: docker build --platform linux/amd64 -t moments . >"$RUNNER_TEMP/build.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/build.log"; exit 1; }
-      # Mounted as the store's package mounts them: Home read-only, with MeTube's
-      # folder and the Moments folder writable on top, and app data. All of it is
-      # owned by 1000, as on the Umbrel, so only the mount can make Home read-only.
+      # Owned by 1000, as on the Umbrel, so only the mount can make Home read-only.
       - name: Start image with the package's mounts
         run: |
           home=$RUNNER_TEMP/home data=$RUNNER_TEMP/data
@@ -86,9 +83,6 @@ jobs:
           test "$mounts" = '[{"path":"","access":"read-only","want":"read-only"},{"path":"Downloads/metube","access":"writable","want":"writable"},{"path":"Moments","access":"writable","want":"writable"}]'
       - name: Check TLS roots
         run: docker exec moments test -s /etc/ssl/certs/ca-certificates.crt
-      # A Save, as the Trimmer makes one, of a clip the image's FFmpeg makes in
-      # MeTube's folder, its AC-3 converted, without a GPU. Once the server lists
-      # no Save, the Moment is all the Moments folder holds.
       - name: Make a Save
         run: |
           docker exec moments ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=320x240:rate=24 -f lavfi -i sine \

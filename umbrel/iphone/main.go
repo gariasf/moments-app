@@ -1,4 +1,3 @@
-// Command iphone serves the iPhone check page on the LAN, with test Moments it makes in iphone/ beside itself, and the run's own Moments.
 package main
 
 import (
@@ -59,41 +58,41 @@ var queue = []moment{
 }
 
 func main() {
-	executable, error := os.Executable()
-	if error != nil {
-		log.Fatal(error)
+	executable, failure := os.Executable()
+	if failure != nil {
+		log.Fatal(failure)
 	}
 	folder := filepath.Join(filepath.Dir(executable), "iphone")
 	media := filepath.Join(folder, "media")
-	if error := os.MkdirAll(media, 0o755); error != nil {
-		log.Fatal(error)
+	if failure := os.MkdirAll(media, 0o755); failure != nil {
+		log.Fatal(failure)
 	}
 	mime.AddExtensionType(".mp4", "video/mp4")
 	mime.AddExtensionType(".m4a", "audio/mp4")
 	for _, group := range []struct {
-		tests   []moment
-		seconds string
+		tests         []moment
+		lengthSeconds string
 	}{{codecs, "2"}, {queue, "1"}} {
 		for _, test := range group.tests {
 			made := filepath.Join(media, test.File)
-			if _, error := os.Stat(made); error == nil {
+			if _, failure := os.Stat(made); failure == nil {
 				continue
 			}
 			arguments := append([]string{"-nostdin", "-v", "error"}, strings.Fields(test.ffmpegArguments)...)
-			ffmpeg := exec.Command("ffmpeg", append(arguments, "-t", group.seconds, "-f", "mp4", made+".part")...)
-			if output, error := ffmpeg.CombinedOutput(); error != nil {
-				log.Fatalf("making %s: %v\n%s", test.File, error, output)
+			ffmpeg := exec.Command("ffmpeg", append(arguments, "-t", group.lengthSeconds, "-f", "mp4", made+".part")...)
+			if output, failure := ffmpeg.CombinedOutput(); failure != nil {
+				log.Fatalf("making %s: %v\n%s", test.File, failure, output)
 			}
-			if error := os.Rename(made+".part", made); error != nil {
-				log.Fatal(error)
+			if failure := os.Rename(made+".part", made); failure != nil {
+				log.Fatal(failure)
 			}
 		}
 	}
 	runMoments := filepath.Join(filepath.Dir(executable), "Moments")
 
-	results, error := os.OpenFile(filepath.Join(folder, "results.txt"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if error != nil {
-		log.Fatal(error)
+	results, failure := os.OpenFile(filepath.Join(folder, "results.txt"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if failure != nil {
+		log.Fatal(failure)
 	}
 	var writing sync.Mutex
 	routes := http.NewServeMux()
@@ -114,9 +113,9 @@ func main() {
 	routes.Handle("GET /media/", http.StripPrefix("/media/", http.FileServer(http.Dir(media))))
 	routes.Handle("GET /media/moments/", http.StripPrefix("/media/moments/", http.FileServer(http.Dir(runMoments))))
 	routes.HandleFunc("POST /results", func(writer http.ResponseWriter, request *http.Request) {
-		line, error := io.ReadAll(http.MaxBytesReader(writer, request.Body, 64<<10))
-		if error != nil {
-			http.Error(writer, error.Error(), http.StatusRequestEntityTooLarge)
+		line, failure := io.ReadAll(http.MaxBytesReader(writer, request.Body, 64<<10))
+		if failure != nil {
+			http.Error(writer, failure.Error(), http.StatusRequestEntityTooLarge)
 			return
 		}
 		writing.Lock()
@@ -124,9 +123,9 @@ func main() {
 		fmt.Fprintf(results, "%s\n", strings.TrimRight(string(line), "\n"))
 	})
 
-	appPort, error := os.ReadFile(filepath.Join(filepath.Dir(executable), "port"))
-	if error != nil {
-		log.Fatal(error)
+	appPort, failure := os.ReadFile(filepath.Join(filepath.Dir(executable), "port"))
+	if failure != nil {
+		log.Fatal(failure)
 	}
 	appProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:" + strings.TrimSpace(string(appPort))})
 	appListener := listen(filepath.Join(folder, "app-port"))
@@ -135,13 +134,13 @@ func main() {
 }
 
 func listen(portFile string) net.Listener {
-	listener, error := net.Listen("tcp", ":0")
-	if error != nil {
-		log.Fatal(error)
+	listener, failure := net.Listen("tcp", ":0")
+	if failure != nil {
+		log.Fatal(failure)
 	}
 	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
-	if error := os.WriteFile(portFile, []byte(port), 0o644); error != nil {
-		log.Fatal(error)
+	if failure := os.WriteFile(portFile, []byte(port), 0o644); failure != nil {
+		log.Fatal(failure)
 	}
 	return listener
 }

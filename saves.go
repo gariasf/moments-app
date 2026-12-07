@@ -10,49 +10,51 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
 
-// A save is a Moment on its way into the Library, from pressing Save in the
-// Trimmer until its file is in the Moments folder, as GET /api/saves lists it.
+type saveState string
+
+const (
+	saveWaiting saveState = "waiting"
+	saveSaving  saveState = "saving"
+	saveFailed  saveState = "failed"
+)
+
+// Fields are only ever added, so the release before can read saves.json.
 type save struct {
-	ID    int     `json:"id"`
-	Path  string  `json:"path"`  // the Source's, as the page sends it
-	Start float64 `json:"start"` // the marks, in seconds of the Source's own time
-	End   float64 `json:"end"`
-	// The audio track, counted from 0 in the probe's list (media.go); nil for
-	// the Source's default.
-	Audio    *int   `json:"audio,omitempty"`
-	Title    string `json:"title"`           // as the owner gave it (library.go)
-	State    string `json:"state"`           // waiting, saving or failed
-	Error    string `json:"error,omitempty"` // why it failed
-	Percent  int    `json:"percent,omitempty"`
-	Replaces string `json:"replaces,omitempty"`
-	Inode    uint64 `json:"inode,omitempty"`
-	Share    string `json:"-"`
+	ID       int       `json:"id"`
+	Path     string    `json:"path"`
+	Start    float64   `json:"start"`
+	End      float64   `json:"end"`
+	Audio    *int      `json:"audio,omitempty"`
+	Title    string    `json:"title"`
+	State    saveState `json:"state"`
+	Error    string    `json:"error,omitempty"`
+	Percent  int       `json:"percent,omitempty"`
+	Replaces string    `json:"replaces,omitempty"`
+	Inode    uint64    `json:"inode,omitempty"`
 }
 
-// saves holds the Saves not yet done, in the order they were made, and saves
-// them one at a time, which leaves the Umbrel's other cores to the Trimmer.
-// It keeps them in saves.json too, so they outlast a restart.
+// One worker: ADR-0004 needs Saves to run one at a time.
 type saves struct {
-	mu       sync.Mutex
-	list     []save
-	last     int           // the latest Save's ID
-	wake     chan struct{} // tells the worker a Save is waiting
-	file     string
-	makeCopy func(save)
+	mutex  sync.Mutex
+	list   []save
+	turns  []func()
+	lastID int
+	wake   chan struct{}
+	file   string
+	home   *os.Root
+	data   string
+	// Set before start, never while the worker runs.
 	replaced func()
 }
 
-// newSaves starts the worker that saves Moments from the Sources in home into
-// its Moments folder, beginning with those kept in the app data folder data.
-// A Save runs on its own, whether the page that made it stays open or not.
 func newSaves(home *os.Root, data string) (*saves, error) {
-	line := &saves{wake: make(chan struct{}, 1), file: filepath.Join(data, "saves.json")}
+	line := &saves{wake: make(chan struct{}, 1), file: filepath.Join(data, "saves.json"), home: home, data: data}
 	kept, readError := os.ReadFile(line.file)
 	if readError != nil && !errors.Is(readError, fs.ErrNotExist) {
 		return nil, readError
@@ -66,94 +68,166 @@ func newSaves(home *os.Root, data string) (*saves, error) {
 			}
 		}
 	}
-	for i := range line.list {
-		if line.list[i].State == "saving" { // the one a stop interrupted starts over
-			line.list[i].State, line.list[i].Percent = "waiting", 0
+	for index := range line.list {
+		if line.list[index].State == saveSaving {
+			line.list[index].State, line.list[index].Percent = saveWaiting, 0
 		}
-		line.last = max(line.last, line.list[i].ID)
+		if line.list[index].State == saveWaiting {
+			line.queueSave(line.list[index].ID)
+		}
+		line.lastID = max(line.lastID, line.list[index].ID)
 	}
 	removeHalfWritten(filepath.Join(home.Name(), "Moments"), ".saving-")
-	go func() {
-		for range line.wake {
-			for pending, found := line.next(); found; pending, found = line.next() {
-				if pending.Share != "" {
-					line.makeCopy(pending)
-					line.finish(pending.ID, "")
-					continue
-				}
-				step, saveError := saveMoment(context.Background(), home, data, pending, func(percent int) { line.progress(pending.ID, percent) })
-				failure := ""
-				if saveError != nil {
-					slog.Error("save failed", "path", pending.Path, "title", pending.Title, "step", step, "err", saveError)
-					lines := strings.Split(strings.TrimSpace(saveError.Error()), "\n")
-					failure = step + " failed: " + lines[len(lines)-1]
-				}
-				line.finish(pending.ID, failure)
-				if pending.Replaces != "" && failure == "" {
-					line.mu.Lock()
-					replaced := line.replaced
-					line.mu.Unlock()
-					if replaced != nil {
-						replaced()
-					}
-				}
-			}
-		}
-	}()
-	line.poke()
 	return line, nil
 }
 
-// removeHalfWritten removes the half-written files a stop left in folder,
-// those whose names start with prefix, and none of the other dotfiles there,
-// such as .DS_Store.
-func removeHalfWritten(folder, prefix string) {
-	entries, readError := os.ReadDir(folder)
-	if readError != nil {
-		slog.Error("can't clean up", "folder", folder, "err", readError)
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) {
-			if removeError := os.Remove(filepath.Join(folder, entry.Name())); removeError != nil {
-				slog.Error("can't remove a half-written file", "err", removeError)
+func (line *saves) start() {
+	go func() {
+		for range line.wake {
+			for turn := line.nextTurn(); turn != nil; turn = line.nextTurn() {
+				turn()
 			}
 		}
+	}()
+}
+
+// Called with sharing.mutex held, so nothing holding line.mutex may call into shares.
+func (line *saves) queue(turn func()) {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	line.turns = append(line.turns, turn)
+	line.poke()
+}
+
+// line.mutex is held.
+func (line *saves) queueSave(id int) {
+	line.turns = append(line.turns, func() { line.run(id) })
+	line.poke()
+}
+
+func (line *saves) nextTurn() func() {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	if len(line.turns) == 0 {
+		return nil
+	}
+	turn := line.turns[0]
+	line.turns = slices.Delete(line.turns, 0, 1)
+	return turn
+}
+
+func (line *saves) run(id int) {
+	pending, found := line.begin(id)
+	if !found {
+		return
+	}
+	step, saveError := saveMoment(context.Background(), line.home, line.data, pending, func(percent int) { line.progress(pending.ID, percent) })
+	failure := ""
+	if saveError != nil {
+		slog.Error("save failed", "path", pending.Path, "title", pending.Title, "step", step, "err", saveError)
+		failure = step + " failed: " + lastLine(saveError)
+	}
+	line.finish(pending.ID, failure)
+	if pending.Replaces != "" && failure == "" {
+		line.replaced()
 	}
 }
 
-// keep rewrites saves.json whole with the Saves listed. ss.mu is held.
-//
-// Fields are only ever added to a save, so that the release before can read it.
-func (ss *saves) keep() {
-	encoded, _ := json.Marshal(onlySaves(ss.list)) // a save always marshals
-	if writeError := writeWhole(ss.file, encoded); writeError != nil {
-		slog.Error("can't keep the Saves", "file", ss.file, "err", writeError)
+// line.mutex is held.
+func (line *saves) keep() {
+	encoded, _ := json.Marshal(line.list)
+	if writeError := writeWhole(line.file, encoded); writeError != nil {
+		slog.Error("can't keep the Saves", "file", line.file, "err", writeError)
 	}
 }
 
-// add puts planned at the back of the line, and returns it as listed.
-func (ss *saves) add(planned save) save {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	return ss.appendSave(planned)
+type askedSave struct {
+	Path  string  `json:"path"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Audio *int    `json:"audio"`
+	Title string  `json:"title"`
 }
 
-// appendSave is add with ss.mu held.
-func (ss *saves) appendSave(planned save) save {
-	// By the millisecond it's made, so an ID a page holds from before a
-	// restart is never another Save's.
-	ss.last = max(int(time.Now().UnixMilli()), ss.last+1)
-	planned.ID, planned.State, planned.Error = ss.last, "waiting", ""
-	ss.list = append(ss.list, planned)
-	ss.keep()
-	ss.poke()
+var (
+	errSaveEndsBeforeStart = errors.New("the Save ends before it starts")
+	errNoVideo             = errors.New("The Trimmer can't play this Source: it has no video.")
+	errNotAudioTrack       = errors.New("audio isn't one of the Source's audio tracks")
+)
+
+// Whatever stops a Source or a Moment opening answers as missing, so nothing outside Home is confirmed to exist.
+type unopened struct{ error }
+
+func (unopened) Is(target error) bool { return target == fs.ErrNotExist }
+
+func planSave(callContext context.Context, home *os.Root, data string, asked askedSave) (save, error) {
+	planned := save{Path: asked.Path, Start: asked.Start, End: asked.End, Audio: asked.Audio, Title: asked.Title}
+	if planned.End < planned.Start {
+		return save{}, errSaveEndsBeforeStart
+	}
+	opened, openError := sourceFile(home, data, planned.Path)
+	if openError != nil {
+		return save{}, unopened{openError}
+	}
+	defer opened.Close()
+	probed, failure := readSource(callContext, opened)
+	if failure != nil {
+		return save{}, failure
+	}
+	if probed.video == nil {
+		return save{}, errNoVideo
+	}
+	if planned.Audio != nil && (*planned.Audio < 0 || *planned.Audio >= len(probed.tracks)) {
+		return save{}, errNotAudioTrack
+	}
+	return planned, nil
+}
+
+type namedSave struct {
+	save
+	SourceName string `json:"sourceName"`
+}
+
+func listedSaves(callContext context.Context, home *os.Root, data string, line *saves) []namedSave {
+	listed := []namedSave{}
+	var library []moment
+	for _, each := range line.all() {
+		if each.Replaces != "" && library == nil {
+			var listError error
+			if library, listError = listLibrary(callContext, home, data); listError != nil {
+				slog.Error("can't name the Moments re-trims replace", "err", listError)
+				library = []moment{}
+			}
+		}
+		if replaced, found := replacedIn(library, each); found {
+			each.Title = replaced.Title
+		}
+		listed = append(listed, namedSave{each, sourceName(home.FS(), each.Path)})
+	}
+	return listed
+}
+
+func (line *saves) add(planned save) save {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	return line.appendSave(planned)
+}
+
+// line.mutex is held.
+func (line *saves) appendSave(planned save) save {
+	// The millisecond it's made, so an ID a page holds from before a restart is never another Save's.
+	line.lastID = max(int(time.Now().UnixMilli()), line.lastID+1)
+	planned.ID, planned.State, planned.Error = line.lastID, saveWaiting, ""
+	line.list = append(line.list, planned)
+	line.keep()
+	line.queueSave(planned.ID)
 	return planned
 }
 
-func (ss *saves) poke() {
+func (line *saves) poke() {
 	select {
-	case ss.wake <- struct{}{}:
-	default: // the worker was told already
+	case line.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -162,127 +236,121 @@ var (
 	errNotFailed = errors.New("the Save hasn't failed")
 )
 
-func (ss *saves) indexOf(id int) int {
-	return slices.IndexFunc(ss.list, func(listed save) bool { return listed.ID == id })
+func (line *saves) indexOf(id int) int {
+	return slices.IndexFunc(line.list, func(listed save) bool { return listed.ID == id })
 }
 
-func (ss *saves) findFailed(id int) (int, error) {
-	index := ss.indexOf(id)
+func (line *saves) findFailed(id int) (int, error) {
+	index := line.indexOf(id)
 	if index < 0 {
 		return index, errNoSave
 	}
-	if ss.list[index].State != "failed" {
+	if line.list[index].State != saveFailed {
 		return index, errNotFailed
 	}
 	return index, nil
 }
 
-func (ss *saves) retry(id int) (save, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	index, err := ss.findFailed(id)
-	if err != nil {
-		return save{}, err
+func (line *saves) retry(id int) (save, error) {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	index, findError := line.findFailed(id)
+	if findError != nil {
+		return save{}, findError
 	}
-	retried := ss.list[index]
-	retried.State, retried.Error = "waiting", ""
-	ss.list = append(slices.Delete(ss.list, index, index+1), retried)
-	ss.keep()
-	ss.poke()
+	retried := line.list[index]
+	retried.State, retried.Error = saveWaiting, ""
+	line.list = append(slices.Delete(line.list, index, index+1), retried)
+	line.keep()
+	line.queueSave(retried.ID)
 	return retried, nil
 }
 
-func (ss *saves) dismiss(id int) error {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	index, err := ss.findFailed(id)
-	if err == nil {
-		ss.list = slices.Delete(ss.list, index, index+1)
-		ss.keep()
+func (line *saves) dismiss(id int) error {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	index, findError := line.findFailed(id)
+	if findError == nil {
+		line.list = slices.Delete(line.list, index, index+1)
+		line.keep()
 	}
-	return err
+	return findError
 }
 
 var errSourceNeeded = errors.New("a Save from this Source is waiting, saving or failed, and a retry needs the Source")
 
-// act runs with ss.mu held.
-func (ss *saves) unless(holds func(save) bool, refusal error, act func() error) error {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if slices.ContainsFunc(ss.list, holds) {
+// act runs with line.mutex held.
+func (line *saves) unless(holds func(save) bool, refusal error, act func() error) error {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	if slices.ContainsFunc(line.list, holds) {
 		return refusal
 	}
 	return act()
 }
 
-// all lists the Saves not yet done, in the order they were made.
-func (ss *saves) all() []save {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	return onlySaves(ss.list)
+func (line *saves) all() []save {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	return slices.Clone(line.list)
 }
 
-func (ss *saves) retrimming() map[string]bool {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+func (line *saves) retrimming() map[string]bool {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
 	identities := map[string]bool{}
-	for _, listed := range ss.list {
-		if listed.Replaces != "" && listed.State != "failed" {
+	for _, listed := range line.list {
+		if listed.Replaces != "" && listed.State != saveFailed {
 			identities[listed.Replaces] = true
 		}
 	}
 	return identities
 }
 
-func onlySaves(list []save) []save {
-	return slices.DeleteFunc(slices.Clone(list), func(listed save) bool { return listed.Share != "" })
-}
-
-// next starts the first Save waiting, if there's one.
-func (ss *saves) next() (save, bool) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	i := slices.IndexFunc(ss.list, func(s save) bool { return s.State == "waiting" })
-	if i < 0 {
+func (line *saves) begin(id int) (save, bool) {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	index := line.indexOf(id)
+	if index < 0 || line.list[index].State != saveWaiting {
 		return save{}, false
 	}
-	ss.list[i].State, ss.list[i].Percent = "saving", 0
-	ss.keep()
-	return ss.list[i], true
+	line.list[index].State, line.list[index].Percent = saveSaving, 0
+	line.keep()
+	return line.list[index], true
 }
 
-func (ss *saves) progress(id, percent int) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if index := ss.indexOf(id); index >= 0 {
-		ss.list[index].Percent = percent
+func (line *saves) progress(id, percent int) {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	if index := line.indexOf(id); index >= 0 {
+		line.list[index].Percent = percent
 	}
 }
 
-// finish ends the Save numbered id: it's done once its Moment is in the
-// Library, or else failed, saying why.
-func (ss *saves) finish(id int, failure string) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	defer ss.keep()
-	index := ss.indexOf(id)
+func (line *saves) finish(id int, failure string) {
+	line.mutex.Lock()
+	defer line.mutex.Unlock()
+	defer line.keep()
+	index := line.indexOf(id)
 	if failure == "" {
-		ss.list = slices.Delete(ss.list, index, index+1)
+		line.list = slices.Delete(line.list, index, index+1)
 		return
 	}
-	ss.list[index].State, ss.list[index].Error = "failed", failure
+	line.list[index].State, line.list[index].Error = saveFailed, failure
 }
 
-// saveMoment cuts the Moment planned from its Source, in home or in Uploads in
-// the app data folder data, into the Moments folder, as a dotfile until it's
-// whole, which the Library ignores, then puts it in place under its title
-// (library.go). A rename across two mounts isn't atomic, so the dotfile is in
-// the Moments folder itself.
-func saveMoment(saveContext context.Context, home *os.Root, data string, planned save, progress func(percent int)) (step string, failure error) {
+// The dotfile is in the Moments folder itself: a rename across two mounts isn't atomic.
+func saveMoment(callContext context.Context, home *os.Root, data string, planned save, progress func(percent int)) (step string, failure error) {
+	defer func() {
+		if panicked := recover(); panicked != nil {
+			slog.Error("save panicked", "stack", string(debug.Stack()))
+			step, failure = "Save", fmt.Errorf("%v", panicked)
+		}
+	}()
 	var replaced moment
 	cutFrom := planned.Path
 	if planned.Replaces != "" {
-		replaced, cutFrom, failure = checkRetrim(saveContext, home, data, planned)
+		replaced, cutFrom, failure = checkRetrim(callContext, home, data, planned)
 		if failure != nil {
 			return "Open", failure
 		}
@@ -292,22 +360,21 @@ func saveMoment(saveContext context.Context, home *os.Root, data string, planned
 		return "Open", failure
 	}
 	defer opened.Close()
-	probed, failure := readSource(saveContext, opened)
+	probed, failure := readSource(callContext, opened)
 	if failure != nil {
 		return "Read", failure
 	}
 	if planned.Audio != nil {
-		if *planned.Audio >= len(probed.tracks) { // the Source was replaced since
+		if *planned.Audio < 0 || *planned.Audio >= len(probed.tracks) {
 			return "Read", errors.New("the audio track chosen is gone")
 		}
 		probed.audio = &probed.tracks[*planned.Audio]
 	} else if planned.Replaces != "" && cutFrom == replaced.SourcePath {
 		probed.audio = nil
 	}
-	// FFmpeg makes it as any file in Home is made, rather than the owner's
-	// alone, as a temporary file is.
+	// FFmpeg makes the file, as any file in Home is made: a temporary file would be the owner's alone.
 	dotfile := filepath.Join(home.Name(), "Moments", fmt.Sprintf(".saving-%d.mp4", planned.ID))
-	defer os.Remove(dotfile) // nothing to remove once placed
+	defer os.Remove(dotfile)
 	origin := replaced
 	if planned.Replaces == "" {
 		origin = moment{SourceName: sourceName(home.FS(), planned.Path), SourcePath: planned.Path, Created: time.Now()}
@@ -318,15 +385,18 @@ func saveMoment(saveContext context.Context, home *os.Root, data string, planned
 	} else if cutFrom == replaced.SourcePath {
 		origin.Start = 0
 	}
-	start, lastFrame, failure := cutMoment(saveContext, opened, probed, origin, planned.Start, planned.End, dotfile, progress)
+	start, lastFrame, failure := cutMoment(callContext, opened, probed, origin, planned.Start, planned.End, dotfile, progress)
 	if failure != nil {
 		return "Write", failure
 	}
-	if failure := checkSave(saveContext, dotfile, lastFrame-start, probed.video.frameLength()); failure != nil {
+	if failure := syncToDisk(dotfile); failure != nil {
+		return "Write", failure
+	}
+	if failure := checkSave(callContext, dotfile, lastFrame-start, probed.video.frameLengthSeconds()); failure != nil {
 		return "Check", failure
 	}
 	if planned.Replaces != "" {
-		return "Move", replaceMoment(saveContext, home, data, dotfile, planned)
+		return "Move", replaceMoment(callContext, home, data, dotfile, planned)
 	}
 	_, failure = place(dotfile, cmp.Or(cleanTitle(planned.Title), cleanTitle(prefill(origin.SourceName, start))), ".mp4")
 	return "Move", failure

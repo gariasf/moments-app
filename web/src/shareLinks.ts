@@ -1,3 +1,5 @@
+import { plural } from "./format.ts";
+
 export type LinkState =
 	| "preparing"
 	| "uploading"
@@ -92,9 +94,6 @@ function expiryText(expires: string | null, now: Date) {
 	if (days <= 0) return "Expires today";
 	return days === 1 ? "Expires tomorrow" : `Expires in ${days} days`;
 }
-
-export const plural = (count: number, word: string) =>
-	`${count} ${word}${count === 1 ? "" : "s"}`;
 
 function watchedText(seconds: number) {
 	if (Math.round(seconds) < 60) return `${Math.round(seconds)} s`;

@@ -25,8 +25,8 @@ const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
 const scratch = `/home/umbrel/moments-check/${branch}`;
 const sourceFile = `'${scratch}/metube/${SOURCE.slice("Downloads/metube/".length)}'`;
 const sourceAside = `'${scratch}/retrim-check-source.webm'`;
-const api = async (path, init) => {
-	const response = await fetch(new URL(`api/${path}`, url), init);
+const api = async (path, request) => {
+	const response = await fetch(new URL(`api/${path}`, url), request);
 	if (!response.ok)
 		throw new Error(`${response.status} ${(await response.text()).trim()}`);
 	return response.status === 204 ? undefined : response.json();

@@ -16,32 +16,52 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode"
-	"unicode/utf8"
 )
 
-// The Library is the MP4 files at the top level of the Moments folder in Home
-// (ADR-0002), each titled by its file's name.
-
 type moment struct {
-	Title      string    `json:"title"`
-	Length     float64   `json:"length"`
-	SourceName string    `json:"sourceName,omitempty"`
-	Created    time.Time `json:"created"`
-	SourcePath string    `json:"sourcePath,omitempty"`
-	Start      float64   `json:"start"`
-	End        float64   `json:"end"`
-	Identity   string    `json:"identity,omitempty"`
-	AudioTrack *int      `json:"audioTrack,omitempty"`
-	inode      uint64
-	stamp      madeFrom
-	unread     bool
+	Title         string    `json:"title"`
+	LengthSeconds float64   `json:"length"`
+	SourceName    string    `json:"sourceName,omitempty"`
+	Created       time.Time `json:"created"`
+	SourcePath    string    `json:"sourcePath,omitempty"`
+	Start         float64   `json:"start"`
+	End           float64   `json:"end"`
+	Identity      string    `json:"identity,omitempty"`
+	AudioTrack    *int      `json:"audioTrack,omitempty"`
+	inode         uint64
+	stamp         madeFrom
+	unread        bool
+	file          string
 }
 
-func listLibrary(requestContext context.Context, home *os.Root, data string) ([]moment, error) {
+type madeFrom struct {
+	SizeBytes int64     `json:"sizeBytes"`
+	Modified  time.Time `json:"modified"`
+}
+
+func stampOf(info fs.FileInfo) madeFrom {
+	return madeFrom{info.Size(), info.ModTime().UTC()}
+}
+
+func (stamp madeFrom) matches(other madeFrom) bool {
+	return stamp.SizeBytes == other.SizeBytes && stamp.Modified.Equal(other.Modified)
+}
+
+// Entries already cached hold these names: a renamed one lists every Moment without it.
+type cachedMoment struct {
+	LengthSeconds float64   `json:"length"`
+	SourceName    string    `json:"sourceName,omitempty"`
+	Created       time.Time `json:"created"`
+	SourcePath    string    `json:"sourcePath,omitempty"`
+	Start         float64   `json:"start"`
+	End           float64   `json:"end"`
+	AudioTrack    *int      `json:"audioTrack,omitempty"`
+}
+
+func listLibrary(callContext context.Context, home *os.Root, data string) ([]moment, error) {
 	entries, readError := fs.ReadDir(home.FS(), "Moments")
 	if errors.Is(readError, fs.ErrNotExist) {
 		return []moment{}, nil
@@ -62,16 +82,19 @@ func listLibrary(requestContext context.Context, home *os.Root, data string) ([]
 		}
 		// Keyed on momentTags too, or Moments cached before a tag was added never show it.
 		cacheName := fmt.Sprintf("library/%x.json", sha256.Sum256(fmt.Appendf(nil, "%q %d %d %s", name, info.Size(), info.ModTime().UnixNano(), momentTags)))
-		var listed moment
-		probedJSON, probeError := cached(data, cacheName, func() ([]byte, error) { return probeMoment(requestContext, home, name) })
+		var probed cachedMoment
+		probedJSON, probeError := cached(data, cacheName, func() ([]byte, error) { return probeMoment(callContext, home, name) })
 		if probeError == nil {
-			probeError = json.Unmarshal(probedJSON, &listed)
+			probeError = json.Unmarshal(probedJSON, &probed)
 		}
 		if probeError != nil {
 			slog.Error("can't read a Moment", "name", name, "err", probeError)
 		}
+		listed := moment{LengthSeconds: probed.LengthSeconds, SourceName: probed.SourceName, Created: probed.Created, SourcePath: probed.SourcePath,
+			Start: probed.Start, End: probed.End, AudioTrack: probed.AudioTrack}
 		listed.unread = probeError != nil
 		listed.stamp = stampOf(info)
+		listed.file = name
 		listed.Title = strings.TrimSuffix(name, extension)
 		if stat, isStat := info.Sys().(*syscall.Stat_t); isStat {
 			listed.inode = stat.Ino
@@ -87,6 +110,24 @@ func listLibrary(requestContext context.Context, home *os.Root, data string) ([]
 	}
 	slices.SortStableFunc(library, func(first, second moment) int { return second.Created.Compare(first.Created) })
 	return library, nil
+}
+
+var errNoMoment = errors.New("no such Moment: it may have been renamed or deleted in Files")
+
+func listedMoment(callContext context.Context, home *os.Root, data, title string) (moment, string, error) {
+	library, listError := listLibrary(callContext, home, data)
+	if listError != nil {
+		return moment{}, "", listError
+	}
+	return titledIn(library, title)
+}
+
+func titledIn(library []moment, title string) (moment, string, error) {
+	index := slices.IndexFunc(library, func(listed moment) bool { return listed.Title == title })
+	if index < 0 {
+		return moment{}, "", errNoMoment
+	}
+	return library[index], filepath.Join("Moments", library[index].file), nil
 }
 
 func isMoment(entry fs.DirEntry) bool {
@@ -112,18 +153,18 @@ func findMoment(home *os.Root, title string) (string, error) {
 			return filepath.Join("Moments", name), nil
 		}
 	}
-	return "", fs.ErrNotExist
+	return "", errNoMoment
 }
 
-func renameMoment(requestContext context.Context, home *os.Root, title, asked string) (string, error) {
+func renameMoment(callContext context.Context, home *os.Root, title, asked string) (string, error) {
 	path, findError := findMoment(home, title)
 	if findError != nil {
 		return "", findError
 	}
 	wanted := cleanTitle(asked)
 	if wanted == "" {
-		var probed moment
-		if probedJSON, probeError := probeMoment(requestContext, home, filepath.Base(path)); probeError == nil {
+		var probed cachedMoment
+		if probedJSON, probeError := probeMoment(callContext, home, filepath.Base(path)); probeError == nil {
 			json.Unmarshal(probedJSON, &probed)
 		}
 		if probed.SourceName != "" {
@@ -141,11 +182,8 @@ func renameMoment(requestContext context.Context, home *os.Root, title, asked st
 	return renamed, nil
 }
 
-func deleteMoment(home *os.Root, data, title string) error {
-	path, findError := findMoment(home, title)
-	if findError != nil {
-		return findError
-	}
+func deleteMoment(home *os.Root, data string, listed moment) error {
+	path := filepath.Join("Moments", listed.file)
 	info, statError := home.Stat(path)
 	if statError != nil {
 		return statError
@@ -162,18 +200,31 @@ func posterName(info fs.FileInfo) string {
 	return fmt.Sprintf("posters/%x.jpg", sha256.Sum256(fmt.Appendf(nil, "%d %d", info.Size(), info.ModTime().UnixNano())))
 }
 
+func momentPoster(callContext context.Context, home *os.Root, data, title string) ([]byte, error) {
+	file, openError := openMoment(home, title)
+	if openError != nil {
+		return nil, unopened{openError}
+	}
+	defer file.Close()
+	info, statError := file.Stat()
+	if statError != nil {
+		return nil, statError
+	}
+	return cached(data, posterName(info), func() ([]byte, error) { return grabFrame(callContext, file, 0, 640) })
+}
+
 const identityLayout = "2006-01-02T15:04:05.000000Z"
 
 const momentTags = "creation_time,moments.source_name,moments.source_path,moments.start,moments.end,moments.audio_track"
 
-func probeMoment(probeContext context.Context, home *os.Root, name string) ([]byte, error) {
+func probeMoment(callContext context.Context, home *os.Root, name string) ([]byte, error) {
 	file, failure := home.Open(filepath.Join("Moments", name))
 	if failure != nil {
 		return nil, failure
 	}
 	defer file.Close()
 	var output bytes.Buffer
-	command := exec.CommandContext(probeContext, "ffprobe", "-v", "error", "-of", "json",
+	command := exec.CommandContext(callContext, "ffprobe", "-v", "error", "-of", "json",
 		"-show_entries", "format=duration:format_tags="+momentTags, input)
 	command.ExtraFiles, command.Stdout = []*os.File{file}, &output
 	if failure := runFFmpeg(command); failure != nil {
@@ -181,15 +232,15 @@ func probeMoment(probeContext context.Context, home *os.Root, name string) ([]by
 	}
 	var probed struct {
 		Format struct {
-			Duration float64           `json:"duration,string"`
-			Tags     map[string]string `json:"tags"`
+			DurationSeconds float64           `json:"duration,string"`
+			Tags            map[string]string `json:"tags"`
 		} `json:"format"`
 	}
 	if failure := json.Unmarshal(output.Bytes(), &probed); failure != nil {
 		return nil, fmt.Errorf("reading ffprobe: %w", failure)
 	}
 	tags := probed.Format.Tags
-	probedMoment := moment{Length: probed.Format.Duration, SourceName: tags["moments.source_name"], SourcePath: tags["moments.source_path"]}
+	probedMoment := cachedMoment{LengthSeconds: probed.Format.DurationSeconds, SourceName: tags["moments.source_name"], SourcePath: tags["moments.source_path"]}
 	probedMoment.Created, _ = time.Parse(time.RFC3339Nano, tags["creation_time"])
 	probedMoment.Start, _ = strconv.ParseFloat(tags["moments.start"], 64)
 	probedMoment.End, _ = strconv.ParseFloat(tags["moments.end"], 64)
@@ -199,73 +250,29 @@ func probeMoment(probeContext context.Context, home *os.Root, name string) ([]by
 	return json.Marshal(probedMoment)
 }
 
-// maxName is the most bytes a file's name takes, ext4's.
-const maxName = 255
-
-// cleanTitle makes t a title a Moment's file can be named after, and the
-// Library shows: / is replaced, as yt-dlp replaces it in MeTube's file names,
-// control characters become spaces, and leading dots, which would hide it, and
-// spaces around it go.
-func cleanTitle(t string) string {
-	t = strings.Map(func(r rune) rune {
+func cleanTitle(title string) string {
+	title = strings.Map(func(character rune) rune {
 		switch {
-		case r == '/':
+		case character == '/':
 			return '⧸'
-		case unicode.IsControl(r):
+		case unicode.IsControl(character):
 			return ' '
 		}
-		return r
-	}, t)
-	t = strings.TrimLeftFunc(t, func(r rune) bool { return r == '.' || unicode.IsSpace(r) })
-	return strings.TrimRightFunc(t, unicode.IsSpace)
+		return character
+	}, title)
+	title = strings.TrimLeftFunc(title, func(character rune) bool { return character == '.' || unicode.IsSpace(character) })
+	return strings.TrimRightFunc(title, unicode.IsSpace)
 }
 
-// prefill is the title of a Moment of the Source named name, from start in
-// seconds of its own time, when the owner gives it none: the name and the
-// start, as Severance S02E07 · 12:34 (web/src/marks.ts).
+// Must give what prefill in web/src/marks.ts gives.
 func prefill(name string, start float64) string {
-	s := int(max(start, 0))
-	if s < 3600 {
-		return fmt.Sprintf("%s · %d:%02d", name, s/60, s%60)
+	seconds := int(max(start, 0))
+	if seconds < 3600 {
+		return fmt.Sprintf("%s · %d:%02d", name, seconds/60, seconds%60)
 	}
-	return fmt.Sprintf("%s · %d:%02d:%02d", name, s/3600, s/60%60, s%60)
-}
-
-// Held while placing: os.Rename replaces a file already there.
-var placing sync.Mutex
-
-// place renames the file at from, in the folder it's in, to title with the
-// extension after it, title cut to fit a file's name, with " (2)", " (3)" and
-// so on after it when the name is taken, and returns the title it took.
-func place(from, title, extension string) (string, error) {
-	placing.Lock()
-	defer placing.Unlock()
-	for attempt := 1; ; attempt++ {
-		suffix := ""
-		if attempt > 1 {
-			suffix = fmt.Sprintf(" (%d)", attempt)
-		}
-		name := fit(title, maxName-len(suffix)-len(extension)) + suffix
-		candidate := filepath.Join(filepath.Dir(from), name+extension)
-		switch _, statError := os.Lstat(candidate); {
-		case errors.Is(statError, fs.ErrNotExist):
-			return name, os.Rename(from, candidate)
-		case statError != nil:
-			return "", statError
-		}
-	}
+	return fmt.Sprintf("%s · %d:%02d:%02d", name, seconds/3600, seconds/60%60, seconds%60)
 }
 
 func fitTitle(title string, suffixBytes int) string {
-	return fit(title, maxName-suffixBytes-len(".mp4"))
-}
-
-// fit cuts s to n bytes at most, between characters, and drops the spaces it
-// leaves at its end.
-func fit(s string, n int) string {
-	for len(s) > n {
-		_, size := utf8.DecodeLastRuneInString(s)
-		s = s[:len(s)-size]
-	}
-	return strings.TrimRightFunc(s, unicode.IsSpace)
+	return fit(title, maxNameBytes-suffixBytes-len(".mp4"))
 }

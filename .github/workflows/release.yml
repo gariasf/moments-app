@@ -1,6 +1,5 @@
 name: Release
 
-# A version tag such as v0.1.0 publishes the image as ghcr.io/gariasf/moments:0.1.0.
 on:
   push:
     tags: ["v*"]
@@ -24,5 +23,4 @@ jobs:
           docker build --platform linux/amd64 -t "$image" .
           echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push --quiet "$image"
-          # The digest the store's compose file pins.
           echo "$image@$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,13 +1,8 @@
-// The codec check (#19): clips that FFmpeg 7.1.5 makes decode in WebKit and in headless Chrome on the
-// Mac as #13's table says, and a Queue of three of them moves on at each `ended`, with each
-// switch's time. usage: node web/checks/codec.mjs
 import { makeMedia, runPage } from "./harness.mjs";
 
 const VIDEO = "-f lavfi -i testsrc2=size=1280x720:rate=24";
 const AUDIO = "-f lavfi -i sine=frequency=440:sample_rate=48000";
 
-// How FFmpeg makes each clip, what ffprobe must read back from it, and where and how #13 says
-// it fails.
 const CLIPS = [
 	{
 		file: "h264-high.mp4",
@@ -76,7 +71,7 @@ const CLIPS = [
 ];
 const QUEUE = CLIPS.filter(({ queue }) => queue).map(({ file }) => file);
 const QUEUE_TIMEOUT_MS = 30_000;
-const FIRST_FRAME_TOLERANCE_S = 0.001;
+const FIRST_FRAME_TOLERANCE_SECONDS = 0.001;
 
 function makeClips() {
 	const { folder, output } = makeMedia([
@@ -89,7 +84,6 @@ function makeClips() {
 				`echo "${file},$(ffprobe -v error -show_entries stream=codec_name,profile,codec_tag_string,pix_fmt,channels -of csv=p=0 ${file} | tr '\\n' ' ')"`,
 		),
 	]);
-	// Side data, such as AC-3's, adds empty fields at the end of a stream's line.
 	const probed = Object.fromEntries(
 		output.split("\n").map((line) =>
 			line
@@ -159,9 +153,9 @@ for (const clip of CLIPS) {
 	console.log(row([clip.file, ...cells]));
 }
 const switches = Object.entries(queued).map(([engine, { results = [] }]) => {
-	for (const { to, firstTimeS } of results) {
-		if (Math.abs(firstTimeS) > FIRST_FRAME_TOLERANCE_S)
-			problems.push(`${engine} queue: ${to} starts at ${firstTimeS} s`);
+	for (const { to, firstTimeSeconds } of results) {
+		if (Math.abs(firstTimeSeconds) > FIRST_FRAME_TOLERANCE_SECONDS)
+			problems.push(`${engine} queue: ${to} starts at ${firstTimeSeconds} s`);
 	}
 	return `${engine} ${results.map(({ to, gapMs, fromEndedMs }) => `${to.replace(/^queue-|\.mp4$/g, "")} ${gapMs}/${fromEndedMs}`).join(", ")}`;
 });

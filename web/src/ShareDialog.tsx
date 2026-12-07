@@ -9,7 +9,15 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { getJSON, send } from "./player";
+import {
+	changeLink,
+	dismissLink,
+	type Expiry,
+	listLinks,
+	makeLink,
+	retryLink,
+	revokeLink,
+} from "./api";
 import {
 	countsText,
 	ended,
@@ -19,8 +27,6 @@ import {
 	type ShareLink,
 	stateText,
 } from "./shareLinks";
-
-type Expiry = "7d" | "30d" | "never";
 
 const expiries: [Expiry, string][] = [
 	["7d", "7 days"],
@@ -100,7 +106,6 @@ function ExpiryChoices({
 }
 
 function Links({ title }: { title: string }) {
-	const linksUrl = `/api/moments/${encodeURIComponent(title)}/links`;
 	const [links, setLinks] = useState<ShareLink[]>();
 	const [name, setName] = useState("");
 	const [expiry, setExpiry] = useState<Expiry>("30d");
@@ -112,7 +117,7 @@ function Links({ title }: { title: string }) {
 		const abort = new AbortController();
 		const timer = setTimeout(
 			() =>
-				getJSON<ShareLink[]>(linksUrl, abort.signal)
+				listLinks(title, abort.signal)
 					.then(setLinks)
 					.catch((error: Error) => {
 						if (error.name !== "AbortError") setProblem(error.message);
@@ -123,18 +128,13 @@ function Links({ title }: { title: string }) {
 			clearTimeout(timer);
 			abort.abort();
 		};
-	}, [linksUrl, links]);
+	}, [title, links]);
 
-	async function makeLink() {
+	async function addLink() {
 		setBusy(true);
 		setProblem("");
 		try {
-			const response = await send(linksUrl, {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ name, expiry }),
-			});
-			const made: ShareLink = await response.json();
+			const made = await makeLink(title, name, expiry);
 			setLinks((listed) => [made, ...(listed ?? [])]);
 			setName("");
 			setExpiry("30d");
@@ -145,12 +145,13 @@ function Links({ title }: { title: string }) {
 		}
 	}
 
-	async function act(token: string, path: string, request: RequestInit) {
+	async function act(
+		token: string,
+		request: () => Promise<ShareLink | undefined>,
+	) {
 		setProblem("");
 		try {
-			const response = await send(`${linksUrl}/${token}${path}`, request);
-			const changed: ShareLink | undefined =
-				response.status === 204 ? undefined : await response.json();
+			const changed = await request();
 			setLinks((listed) =>
 				changed
 					? listed?.map((link) => (link.token === token ? changed : link))
@@ -162,11 +163,7 @@ function Links({ title }: { title: string }) {
 	}
 
 	const change = (token: string, fields: { name?: string; expiry?: Expiry }) =>
-		act(token, "", {
-			method: "PATCH",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(fields),
-		});
+		act(token, () => changeLink(title, token, fields));
 
 	const now = new Date();
 	return (
@@ -175,7 +172,7 @@ function Links({ title }: { title: string }) {
 				className="grid gap-2.5"
 				onSubmit={(event) => {
 					event.preventDefault();
-					makeLink();
+					addLink();
 				}}
 			>
 				<Input
@@ -209,9 +206,15 @@ function Links({ title }: { title: string }) {
 							changeExpiry={(newExpiry) =>
 								change(link.token, { expiry: newExpiry })
 							}
-							revoke={() => act(link.token, "/revoke", { method: "POST" })}
-							retry={() => act(link.token, "/retry", { method: "POST" })}
-							dismiss={() => act(link.token, "", { method: "DELETE" })}
+							revoke={() =>
+								act(link.token, () => revokeLink(title, link.token))
+							}
+							retry={() => act(link.token, () => retryLink(title, link.token))}
+							dismiss={() =>
+								act(link.token, () =>
+									dismissLink(title, link.token).then(() => undefined),
+								)
+							}
 						/>
 					))}
 				</ul>

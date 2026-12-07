@@ -35,9 +35,11 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { deleteMoment, fileUrl, renameMoment } from "./api";
+import { plural } from "./format";
 import { ShareDialog } from "./ShareDialog";
-import { useShell } from "./Shell";
-import { endsText, liveLinks, plural, type ShareLink } from "./shareLinks";
+import { endsText, liveLinks, type ShareLink } from "./shareLinks";
+import { useShell } from "./shellContext";
 
 export function MomentMenu({
 	title,
@@ -64,23 +66,15 @@ export function MomentMenu({
 	const { sharingSetUp } = useShell();
 	const [problem, setProblem] = useState("");
 	const [busy, setBusy] = useState(false);
-	const momentUrl = `/api/moments/${encodeURIComponent(title)}`;
 	const live = liveLinks(links);
 
-	async function change(init: RequestInit) {
+	async function change(request: () => Promise<string | undefined>) {
 		setBusy(true);
 		setProblem("");
 		try {
-			const response = await fetch(momentUrl, init);
-			if (init.method === "DELETE" && response.status === 503)
-				throw new Error(
-					"Not deleted. Cloudflare can't be reached, so its share links would keep playing. Try again once the internet is back.",
-				);
-			if (!response.ok) throw new Error((await response.text()).trim());
+			const renamedTo = await request();
 			setDialog(undefined);
-			onChanged(
-				init.method === "PATCH" ? (await response.json()).title : undefined,
-			);
+			onChanged(renamedTo);
 		} catch (error) {
 			setProblem((error as Error).message);
 		} finally {
@@ -151,7 +145,7 @@ export function MomentMenu({
 						</DropdownMenuItem>
 					)}
 					<DropdownMenuItem
-						render={<a href={`${momentUrl}/file?download`} download />}
+						render={<a href={`${fileUrl(title)}?download`} download />}
 					>
 						<Download />
 						Download
@@ -181,11 +175,9 @@ export function MomentMenu({
 						onSubmit={(event) => {
 							event.preventDefault();
 							const asked = new FormData(event.currentTarget).get("title");
-							change({
-								method: "PATCH",
-								headers: { "Content-Type": "application/json" },
-								body: JSON.stringify({ title: asked }),
-							});
+							change(
+								async () => (await renameMoment(title, asked as string)).title,
+							);
 						}}
 					>
 						<DialogHeader>
@@ -256,7 +248,20 @@ export function MomentMenu({
 						<Button
 							variant="destructive"
 							disabled={busy}
-							onClick={() => change({ method: "DELETE" })}
+							onClick={() =>
+								change(() =>
+									deleteMoment(title).then(
+										() => undefined,
+										(error: Error & { status?: number }) => {
+											throw error.status === 503
+												? new Error(
+														"Not deleted. Cloudflare can't be reached, so its share links would keep playing. Try again once the internet is back.",
+													)
+												: error;
+										},
+									),
+								)
+							}
 						>
 							{live.length === 0
 								? "Delete"

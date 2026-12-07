@@ -3,27 +3,13 @@ import { ChevronRight, Film, Folder, Search, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getJSON } from "./player";
-import { type LibraryMoment, useShell } from "./Shell";
+import { type Listing, listMoments, listSources, type Video } from "./api";
+import { plural } from "./format";
+import { useShell } from "./shellContext";
 import { dropRefusal, formatSize, videoExtensions } from "./upload";
-
-// What GET /api/sources answers (sources.go). Paths are relative to Home.
-type Listing = {
-	folders: { name: string; path: string }[];
-	videos: Video[];
-};
-// sourceName is the Source's name, from its folders: Pioneer One S02E07.
-export type Video = {
-	name: string;
-	path: string;
-	size: number;
-	sourceName: string;
-	deletable?: boolean;
-};
 
 export type Place = { path: string };
 
-// Opens on place again for each new Place object, even at the same path.
 export function SourceBrowser({
 	place,
 	playing,
@@ -42,19 +28,18 @@ export function SourceBrowser({
 		setUploadError,
 		uploadCount,
 	} = useShell();
-	const [path, setPath] = useState(place.path); // "" is Home
+	const [path, setPath] = useState(place.path);
 	const [query, setQuery] = useState("");
 	const [placeAsked, setPlaceAsked] = useState(place);
+	// By identity: a new Place reopens even at the same path.
 	if (place !== placeAsked) {
 		setPlaceAsked(place);
 		setQuery("");
 		setPath(place.path);
 	}
-	// A listing keeps the search it answers, "" for a folder, so the list never
-	// shows one as the other while the next is on its way.
 	const [listing, setListing] = useState<Listing & { search: string }>();
 	const [error, setError] = useState("");
-	const counts = new Map<string, number>(); // by path
+	const counts = new Map<string, number>();
 	for (const { sourcePath = "" } of library ?? [])
 		counts.set(sourcePath, (counts.get(sourcePath) ?? 0) + 1);
 	const [dragging, setDragging] = useState(false);
@@ -74,7 +59,7 @@ export function SourceBrowser({
 
 	useEffect(() => {
 		const abort = new AbortController();
-		getJSON<LibraryMoment[]>("/api/moments", abort.signal)
+		listMoments(abort.signal)
 			.then(setLibrary)
 			.catch(() => {});
 		return () => abort.abort();
@@ -83,18 +68,14 @@ export function SourceBrowser({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a new upload, or the Source playing closed and maybe deleted, lists again
 	useEffect(() => {
 		const abort = new AbortController();
-		// A search waits for a pause in typing; a folder opens at once.
 		const timer = setTimeout(
 			async () => {
 				try {
-					const params = new URLSearchParams(
+					const listed = await listSources(
 						trimmedQuery ? { q: trimmedQuery } : { path },
+						abort.signal,
 					);
-					const response = await fetch(`/api/sources?${params}`, {
-						signal: abort.signal,
-					});
-					if (!response.ok) throw new Error((await response.text()).trim());
-					setListing({ ...(await response.json()), search: trimmedQuery });
+					setListing({ ...listed, search: trimmedQuery });
 					setError("");
 				} catch (failure) {
 					if (!abort.signal.aborted) setError((failure as Error).message);
@@ -255,7 +236,7 @@ export function SourceBrowser({
 										</span>
 										{count > 0 && (
 											<span
-												title={`${count} ${count === 1 ? "Moment" : "Moments"} made from it`}
+												title={`${plural(count, "Moment")} made from it`}
 												className="rounded-sm bg-primary/20 px-1.5 font-semibold text-primary-foreground text-xs tabular-nums"
 											>
 												{count}

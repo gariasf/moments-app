@@ -27,63 +27,59 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import {
+	deleteSource,
+	dismissSave,
+	framesAround,
+	listMoments,
+	listMounts,
+	listSaves,
+	type Mount,
+	makeSave,
+	retrySave,
+	type Video,
+} from "./api";
+import { clock, formatLength, plural } from "./format";
+import { KeyHint } from "./KeyHint";
+import { useMarks, useSourcePlayback } from "./markedSource";
+import {
 	around,
+	beforeEnd,
 	clear,
-	FAR,
-	type Frames,
+	FAR_SECONDS,
+	isModified,
+	lastFrame,
 	type Marks,
 	type Nudge,
 	noMarks,
-	nudge,
 	prefill,
 	press,
-	type Span,
 	seek,
 	setAt,
 	span,
 	typed,
 	typedSpan,
 } from "./marks";
-import { type AudioTrack, getJSON, type Playback, playSource } from "./player";
-import type { Stretch } from "./retrimLabels";
-import { Toolbar, useLeaveGuard, useShell } from "./Shell";
-import { type Place, SourceBrowser, type Video } from "./SourceBrowser";
-import { anyOnItsWay, type Save, saveStatus } from "./saves";
+import { type AudioTrack, type Playback, type Probe, toggle } from "./player";
+import { SeekBar } from "./SeekBar";
+import { type Place, SourceBrowser } from "./SourceBrowser";
+import {
+	afterPoll,
+	anyOnItsWay,
+	type MomentFromHere,
+	madeFromSource,
+	type Save,
+	saveStatus,
+	taken,
+} from "./saves";
+import { useLeaveGuard, useShell } from "./shellContext";
+import { Toolbar } from "./Toolbar";
 import { useTabTitle } from "./title";
 import { formatSize } from "./upload";
 
-type Moment = {
-	title: string;
-	length: number;
-	sourcePath?: string;
-	start: number;
-	end: number;
-	last?: number;
-};
-
-type Made = {
-	key: string;
-	title: string;
-	start: number;
-	end: number;
-	marks?: { start: number; end: number };
-	save?: Save;
-	length?: number;
-};
-
-async function askForSave(url: string, request: RequestInit): Promise<Save> {
-	const response = await fetch(url, request);
-	if (!response.ok) throw new Error((await response.text()).trim());
-	return { ...((await response.json()) as Save), answered: performance.now() };
-}
-
-// What GET /api/mounts answers (main.go): how the server finds the folders
-// the package mounts, "" being Home, and how each should be.
-type Mount = {
-	path: string;
-	access: "read-only" | "writable" | "missing";
-	want: "read-only" | "writable";
-};
+const answered = (save: Save): Save => ({
+	...save,
+	answered: performance.now(),
+});
 
 export function Trimmer({ place }: { place: Place }) {
 	const [source, setSource] = useState<Video>();
@@ -108,7 +104,6 @@ export function Trimmer({ place }: { place: Place }) {
 	const [placeShown, setPlaceShown] = useState(place);
 	if (place !== placeShown) {
 		setPlaceShown(place);
-		// Below md the list is hidden while a Source plays.
 		if (source && matchMedia("(width < 48rem)").matches) done();
 	}
 	useLeaveGuard(source?.deletable ? askFirst : undefined);
@@ -161,9 +156,9 @@ export function Trimmer({ place }: { place: Place }) {
 function NoSource() {
 	const [mounts, setMounts] = useState<Mount[]>([]);
 	useEffect(() => {
-		getJSON<Mount[]>("/api/mounts")
+		listMounts()
 			.then(setMounts)
-			.catch(() => {}); // the Source list reports a server that can't be reached
+			.catch(() => {});
 	}, []);
 	return (
 		<main className="grid place-items-center p-6 text-center md:col-start-2">
@@ -189,17 +184,6 @@ function NoSource() {
 	);
 }
 
-// Player plays the Source at path from its start. Space or a click plays and
-// pauses it, J and L jump 10 s back and forward, and ← and → step a frame
-// while paused and 5 s while playing. I and O mark a Moment's start and end
-// (marks.ts), and Esc clears them. Once both are marked, the marked stretch
-// loops until a seek away from it, and \ turns the loop off and on. With the
-// edge selected marked, ← and → nudge it, and ⇧← and ⇧→ further, as the
-// nudge buttons do, and Tab selects the other edge. A Source with several
-// audio tracks plays its default until another is picked. Enter or Save saves
-// the marked Moment, with the audio track playing, under the title in its
-// field, prefilled from sourceName and the start: the marks clear, playback
-// carries on from the end, and the Save shows until it's saved.
 function Player({
 	path,
 	sourceName,
@@ -210,40 +194,33 @@ function Player({
 	onLeave,
 }: Video & { asking: boolean; onStay: () => void; onLeave: () => void }) {
 	const { setLibrary } = useShell();
-	const video = useRef<HTMLVideoElement>(null);
-	const playback = useRef<Playback>(null);
-	const [problem, setProblem] = useState("");
-	const [time, setTime] = useState(0);
-	const [paused, setPaused] = useState(true);
-	const [duration, setDuration] = useState(0);
 	const [rate, setRate] = useState(1);
 	const [tracks, setTracks] = useState<AudioTrack[]>([]);
-	const [track, setTrack] = useState(0); // the one playing, from 0
-	const [marks, setMarks] = useState(noMarks);
-	// The marks as the latest change left them, which keys read before React
-	// renders them.
-	const latest = useRef(noMarks);
-	const change = useCallback((edit: (marks: Marks) => Marks) => {
-		latest.current = edit(latest.current);
-		setMarks(latest.current);
+	const [track, setTrack] = useState(0);
+	const showTracks = useCallback(({ audioTracks = [] }: Probe) => {
+		setTracks(audioTracks);
+		setTrack(audioTracks.findIndex((audioTrack) => audioTrack.default));
 	}, []);
-	// What the nudge buttons call, set by the keys' effect, so that their nudges
-	// wait their turn with the keys'.
-	const nudging = useRef<(nudge: Nudge) => void>(undefined);
-	const editing = useRef<EdgeEdits>(undefined);
-	// The title the owner typed, else the field shows the prefilled one.
+	const { video, videoProps, playback, problem, time, duration, paused } =
+		useSourcePlayback(path, showTracks);
+	const { marks, latest, change, later, waiting, nudgeNow } = useMarks(
+		path,
+		playback,
+		noMarks,
+	);
 	const [title, setTitle] = useState<string>();
-	const [saves, setSaves] = useState<Save[]>([]); // in the order made
-	const [moments, setMoments] = useState<Moment[]>([]); // oldest first
+	const [saves, setSaves] = useState<Save[]>([]);
+	const [moments, setMoments] = useState<MomentFromHere[]>([]);
 	const savesNow = useRef(saves);
 	savesNow.current = saves;
 	const lastFrames = useRef(new Map<number, number>());
-	const refused = useRef(0); // how many Saves the server refused
-	// What Enter, Save and the title field call, set by the keys' effect, so a
-	// Save waits for the marks pressed before it; and the save it calls, as the
-	// latest render has the title and audio track.
-	const saving = useRef<() => void>(undefined);
+	const refused = useRef(0);
+	// Not cleared on close, so a Save already asked for still goes out.
 	const saveMarks = useRef<() => void>(undefined);
+	const saveInTurn = useCallback(
+		() => later(async () => saveMarks.current?.()),
+		[later],
+	);
 	const put = (save: Save, replacing?: number) =>
 		setSaves((all) =>
 			replacing === undefined
@@ -251,12 +228,8 @@ function Player({
 				: all.map((other) => (other.id === replacing ? save : other)),
 		);
 	const send = (sent: string, replacing?: number) =>
-		askForSave("/api/saves", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: sent,
-		}).then(
-			(made) => put(made, replacing),
+		makeSave(sent).then(
+			(made) => put(answered(made), replacing),
 			(error: Error) =>
 				put(
 					{
@@ -269,59 +242,40 @@ function Player({
 					replacing,
 				),
 		);
+	const listedAgain = ({ status }: Error & { status?: number }) => {
+		if (status !== 404 && status !== 409) return false;
+		refresh.current?.(new AbortController().signal);
+		return true;
+	};
 	const retry = (save: Save) => {
 		if (save.sent) {
 			send(save.sent, save.id);
 			return;
 		}
-		askForSave(`/api/saves/${save.id}/retry`, { method: "POST" }).then(
-			(made) => put(made, save.id),
-			(error: Error) => put({ ...save, error: error.message }, save.id),
+		retrySave(save.id).then(
+			(made) => put(answered(made), save.id),
+			(error: Error) => {
+				if (!listedAgain(error))
+					put({ ...save, error: error.message }, save.id);
+			},
 		);
 	};
 	const dismiss = async (save: Save) => {
 		try {
-			if (!save.sent) {
-				const response = await fetch(`/api/saves/${save.id}`, {
-					method: "DELETE",
-				});
-				if (!response.ok && response.status !== 404)
-					throw new Error((await response.text()).trim());
-			}
+			if (!save.sent) await dismissSave(save.id);
 		} catch (error) {
-			put(
-				{ ...save, error: `Dismiss failed: ${(error as Error).message}` },
-				save.id,
-			);
+			if (!listedAgain(error as Error))
+				put(
+					{ ...save, error: `Dismiss failed: ${(error as Error).message}` },
+					save.id,
+				);
 			return;
 		}
 		setSaves((all) => all.filter((other) => other.id !== save.id));
 	};
-	const made: Made[] = [
-		...moments.map((moment) => ({
-			key: `moment ${moment.start} ${moment.end} ${moment.title}`,
-			title: moment.title,
-			start: moment.start,
-			end: moment.end,
-			length: moment.length,
-			marks:
-				moment.last === undefined
-					? undefined
-					: { start: moment.start, end: moment.last },
-		})),
-		...saves.map((save) => ({
-			key: `save ${save.id}`,
-			title: save.title,
-			start: save.start,
-			end: save.end,
-			marks: { start: save.start, end: save.end },
-			save,
-		})),
-	];
-	const taken = ({ start, end }: Marks) =>
-		made.some((item) => item.marks?.start === start && item.marks?.end === end);
+	const made = madeFromSource(moments, saves);
 	const loadMoments = async (signal: AbortSignal) => {
-		const library = await getJSON<Moment[]>("/api/moments", signal);
+		const library = await listMoments(signal);
 		setLibrary(library);
 		const fromHere = library
 			.filter((moment) => moment.sourcePath === path)
@@ -329,17 +283,15 @@ function Player({
 		return Promise.all(
 			fromHere.map(async (moment) => {
 				const end = moment.end || moment.start + moment.length;
-				const before = end - 0.001;
+				const before = beforeEnd(end);
 				if (!lastFrames.current.has(end)) {
 					const frames = await framesAround(
 						path,
 						[[before, before]],
 						signal,
 					).catch(() => undefined);
-					const ends = (frames?.cleanEnds ?? []).filter(
-						(time) => time <= before,
-					);
-					if (ends.length) lastFrames.current.set(end, Math.max(...ends));
+					const last = frames && lastFrame(frames, end);
+					if (last !== undefined) lastFrames.current.set(end, last);
 				}
 				return { ...moment, end, last: lastFrames.current.get(end) };
 			}),
@@ -349,43 +301,32 @@ function Player({
 	const refresh =
 		useRef<(signal: AbortSignal, withMoments?: boolean) => void>(undefined);
 	refresh.current = async (signal, withMoments) => {
-		const asked = performance.now();
-		const listed = await getJSON<Save[]>("/api/saves", signal).catch(
-			() => undefined,
-		);
+		const askedAtMs = performance.now();
+		const listed = await listSaves(signal).catch(() => undefined);
 		if (!listed) return;
 		const ours = listed.filter((save) => save.path === path);
-		const unlisted = (save: Save) =>
-			!ours.some((other) => other.id === save.id);
-		// A list asked for before the server took a Save doesn't hold it yet.
-		const pending = (save: Save) => save.id < 0 || (save.answered ?? 0) > asked;
-		const done = savesNow.current.some(
-			(save) => unlisted(save) && !pending(save),
-		);
-		let fromHere: Moment[] | undefined;
-		if (withMoments || done) {
+		let fromHere: MomentFromHere[] | undefined;
+		if (withMoments || afterPoll(savesNow.current, ours, askedAtMs).finished) {
 			fromHere = await loadMoments(signal).catch(() => undefined);
 			if (!fromHere) return;
 		}
 		if (fromHere) setMoments(fromHere);
-		if (asked < newestApplied.current) return;
-		newestApplied.current = asked;
-		setSaves((all) => [
-			...ours,
-			...all.filter((save) => unlisted(save) && pending(save)),
-		]);
+		if (askedAtMs < newestApplied.current) return;
+		newestApplied.current = askedAtMs;
+		setSaves((all) => afterPoll(all, ours, askedAtMs).saves);
 	};
 	useEffect(() => {
 		saveMarks.current = () => {
 			const { start, end } = latest.current;
-			if (start === undefined || end === undefined || taken(latest.current))
+			if (
+				start === undefined ||
+				end === undefined ||
+				taken(made, latest.current)
+			)
 				return;
 			const named = title?.trim() || prefill(sourceName, start);
 			change(() => noMarks);
 			setTitle(undefined);
-			// Playback carries on from the end's frame, a millisecond in, as the
-			// loop's start; without the loop, which would go back from there. The
-			// Save is sent even once the Source is closed, as Enter asked.
 			playback.current?.loop();
 			playback.current?.seek(end + 0.001);
 			video.current?.play().catch(() => {});
@@ -417,164 +358,121 @@ function Player({
 		};
 	}, [onItsWay]);
 	useEffect(() => {
-		if (!video.current) return;
-		playback.current = playSource(
-			video.current,
-			path,
-			setProblem,
-			undefined,
-			({ audioTracks = [] }) => {
-				setTracks(audioTracks);
-				setTrack(audioTracks.findIndex((t) => t.default));
-			},
-		);
-		return playback.current.stop;
-	}, [path]);
-	useEffect(() => {
 		if (video.current) video.current.playbackRate = rate;
-	}, [rate]);
+	}, [rate, video]);
 	useEffect(() => {
-		if (marks.loop) playback.current?.loop(marks.start, marks.end);
-		else playback.current?.loop();
-	}, [marks]);
-	useEffect(() => {
-		// A mark waits for the frames around it, and marks follow one another
-		// in the order their keys were pressed.
-		const stop = new AbortController();
-		let marking = Promise.resolve();
-		let queued = 0; // marks waiting their turn
-		const later = (mark: () => Promise<void>) => {
-			queued++;
-			marking = marking
-				.then(mark)
-				.catch(() => {}) // a mark the server can't place isn't made
-				.finally(() => queued--);
-		};
-		// moved tells the marks where a seek went: away from them, the loop stops.
-		const moved = (p: Playback) => change((m) => seek(m, p.playhead()));
-		// move nudges a button's edge, or an arrow's, the one selected by the time
-		// its turn comes, and the preview holds on it (player.ts). An arrow with
-		// that edge unmarked steps the playhead: a frame while paused, 5 s while
-		// playing.
-		const move = (n: Nudge) =>
-			later(async () => {
-				const [v, p] = [video.current, playback.current];
-				const over = span(latest.current, n);
-				if (over) {
-					const frames = await framesAround(path, [over], stop.signal);
-					const { marks: next, preview } = nudge(latest.current, n, frames);
-					change(() => next);
-					if (preview)
-						p?.hold(preview.hold, preview.play, next.start, next.end);
-				} else if (!n.edge && !n.far && v && p) {
-					if (v.paused) p.step(n.by);
-					else p.jump(5 * n.by);
-					moved(p);
+		const moved = (player: Playback) =>
+			change((current) => seek(current, player.playhead()));
+		const move = (asked: Nudge) =>
+			later(async (signal) => {
+				const [element, player] = [video.current, playback.current];
+				if (span(latest.current, asked)) await nudgeNow(asked, signal);
+				else if (!asked.edge && !asked.far && element && player) {
+					if (element.paused) player.step(asked.by);
+					else player.jump(5 * asked.by);
+					moved(player);
 				}
 			});
-		nudging.current = move;
-		editing.current = {
-			clear: (edge) => later(async () => change((marks) => clear(marks, edge))),
-			reset: () => later(async () => change(() => noMarks)),
-			type: (edge, text) =>
-				new Promise((resolve) =>
-					later(async () => {
-						const duration = video.current?.duration || Infinity;
-						const time = typed(latest.current, edge, text, duration);
-						if (typeof time === "string") return resolve(time);
-						const frames = await framesAround(
-							path,
-							[typedSpan(time)],
-							stop.signal,
-						).catch(() => undefined);
-						if (!frames) return resolve("The frames there didn't load");
-						const placed = setAt(latest.current, edge, time, frames);
-						if (typeof placed === "string") return resolve(placed);
-						change(() => placed);
-						resolve("");
-					}),
-				),
-		};
-		saving.current = () => later(async () => saveMarks.current?.());
-		const onKey = (e: KeyboardEvent) => {
-			const [v, p] = [video.current, playback.current];
-			const key = e.key.toLowerCase();
-			const arrowKey = key === "arrowleft" || key === "arrowright";
-			// But \, typed with ⌥ on a Spanish keyboard, and ⌥⇧ on a German one,
-			// and ⇧← and ⇧→, which nudge further.
-			const modified =
-				e.metaKey ||
-				e.ctrlKey ||
-				(key !== "\\" && (e.altKey || (e.shiftKey && !arrowKey)));
-			if (!v || !p || modified || !v.checkVisibility()) return;
-			// Keys picking from a list, such as the audio tracks', are the list's,
-			// and keys typed into the title are the title's: Enter there submits
-			// it, and Esc gives the keys back.
+		const onKey = (event: KeyboardEvent) => {
+			const [element, player] = [video.current, playback.current];
+			const key = event.key.toLowerCase();
 			if (
-				e.target instanceof Element &&
-				e.target.closest("[role=listbox],[role=alertdialog]")
+				!element ||
+				!player ||
+				isModified(event) ||
+				!element.checkVisibility()
 			)
 				return;
-			if (e.target instanceof HTMLInputElement) {
-				if (key === "escape") e.target.blur();
+			if (
+				event.target instanceof Element &&
+				event.target.closest("[role=listbox],[role=alertdialog]")
+			)
+				return;
+			if (event.target instanceof HTMLInputElement) {
+				if (key === "escape") event.target.blur();
 				return;
 			}
-			// With no edge to select, nor one on its way, Tab moves the focus, as
-			// anywhere, and with no Moment to save, Enter presses the button focused.
 			const marked = latest.current;
-			if (key === "tab" && marked.start === undefined && !queued) return;
+			if (key === "tab" && marked.start === undefined && !waiting()) return;
 			const whole = marked.start !== undefined && marked.end !== undefined;
-			if (key === "enter" && !whole && !queued) return;
+			if (key === "enter" && !whole && !waiting()) return;
 			switch (key) {
 				case " ":
-					if (!e.repeat) toggle(v);
+					if (!event.repeat) toggle(element);
 					break;
 				case "j":
-					p.jump(-10);
-					moved(p);
+					player.jump(-10);
+					moved(player);
 					break;
 				case "l":
-					p.jump(10);
-					moved(p);
+					player.jump(10);
+					moved(player);
 					break;
 				case "arrowleft":
 				case "arrowright":
-					// Held down, an arrow goes as fast as the server answers.
-					if (!e.repeat || !queued)
-						move({ by: key === "arrowleft" ? -1 : 1, far: e.shiftKey });
+					if (!event.repeat || !waiting())
+						move({ by: key === "arrowleft" ? -1 : 1, far: event.shiftKey });
 					break;
 				case "enter":
-					if (!e.repeat) saving.current?.();
+					if (!event.repeat) saveInTurn();
 					break;
 				case "i":
 				case "o":
 				case "\\":
 				case "escape":
 				case "tab": {
-					if (e.repeat) break;
-					const at = p.playhead();
-					later(async () => {
+					if (event.repeat) break;
+					const at = player.playhead();
+					later(async (signal) => {
 						const spans = around(key, at);
-						const frames = await framesAround(path, spans, stop.signal);
-						change((m) => press(m, key, at, frames));
+						const frames = await framesAround(path, spans, signal);
+						change((current) => press(current, key, at, frames));
 					});
 					break;
 				}
 				default:
 					return;
 			}
-			e.preventDefault(); // no scrolling, and no click on a focused button
-			e.stopPropagation(); // nor a pick by first letter on the focused picker
+			event.preventDefault(); // or Space scrolls the page and clicks a focused button
+			event.stopPropagation(); // or a focused picker picks by first letter
 		};
 		// Before the page's own handlers, so the keys are the Trimmer's wherever
 		// the focus is, but in a list or the title.
 		addEventListener("keydown", onKey, true);
-		return () => {
-			stop.abort();
-			nudging.current = saving.current = editing.current = undefined;
-			removeEventListener("keydown", onKey, true);
-		};
-	}, [path, change]);
+		return () => removeEventListener("keydown", onKey, true);
+	}, [
+		path,
+		change,
+		later,
+		waiting,
+		nudgeNow,
+		latest,
+		video,
+		playback,
+		saveInTurn,
+	]);
+	const edits: EdgeEdits = {
+		clear: (edge) => later(async () => change((marks) => clear(marks, edge))),
+		reset: () => later(async () => change(() => noMarks)),
+		type: (edge, text) =>
+			new Promise((resolve) =>
+				later(async (signal) => {
+					const duration = video.current?.duration || Infinity;
+					const time = typed(latest.current, edge, text, duration);
+					if (typeof time === "string") return resolve(time);
+					const frames = await framesAround(
+						path,
+						[typedSpan(time)],
+						signal,
+					).catch(() => undefined);
+					if (!frames) return resolve("The frames there didn't load");
+					const placed = setAt(latest.current, edge, time, frames);
+					if (typeof placed === "string") return resolve(placed);
+					change(() => placed);
+					resolve("");
+				}),
+			),
+	};
 	const playOrPause = paused ? "Play" : "Pause";
 	const markedLength =
 		marks.start === undefined || marks.end === undefined
@@ -592,17 +490,8 @@ function Player({
 						{problem}
 					</p>
 				)}
-				{/* biome-ignore lint/a11y/useMediaCaption: no subtitles in v1 (#17) */}
 				<video
-					ref={video}
-					hidden={!!problem}
-					playsInline
-					onClick={() => toggle(video.current)}
-					onPlay={() => setPaused(false)}
-					onPause={() => setPaused(true)}
-					onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
-					// NaN once the Source is gone
-					onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
+					{...videoProps}
 					className="aspect-video min-h-0 w-full rounded-lg bg-black"
 				/>
 				<div
@@ -659,18 +548,16 @@ function Player({
 						made={made}
 						onSeek={(to) => {
 							playback.current?.seek(to);
-							change((m) => seek(m, to));
+							change((current) => seek(current, to));
 						}}
 					/>
 					<Edges
 						marks={marks}
 						duration={duration}
-						onNudge={(nudge) => nudging.current?.(nudge)}
-						onClear={(edge) => editing.current?.clear(edge)}
-						onReset={() => editing.current?.reset()}
-						onType={(edge, text) =>
-							editing.current?.type(edge, text) ?? Promise.resolve("")
-						}
+						onNudge={(nudge) => later((signal) => nudgeNow(nudge, signal))}
+						onClear={edits.clear}
+						onReset={edits.reset}
+						onType={edits.type}
 					/>
 				</div>
 				<p role="status" hidden={!!problem} className="min-h-5 text-sm">
@@ -678,12 +565,11 @@ function Player({
 				</p>
 				<form
 					hidden={!!problem}
-					onSubmit={(e) => {
-						e.preventDefault();
-						// Then the keys are the Trimmer's again.
+					onSubmit={(event) => {
+						event.preventDefault();
 						if (document.activeElement instanceof HTMLElement)
 							document.activeElement.blur();
-						saving.current?.();
+						saveInTurn();
 					}}
 					className="flex gap-2"
 				>
@@ -696,13 +582,13 @@ function Player({
 								? ""
 								: prefill(sourceName, marks.start))
 						}
-						onChange={(e) => setTitle(e.target.value)}
+						onChange={(event) => setTitle(event.target.value)}
 					/>
 					<Button
 						type="submit"
 						aria-keyshortcuts="Enter"
 						title="Save the marked Moment under its title (Enter); playback carries on from its end"
-						disabled={markedLength === undefined || taken(marks)}
+						disabled={markedLength === undefined || taken(made, marks)}
 					>
 						Save{markedLength !== undefined && ` ${formatLength(markedLength)}`}
 						<KeyHint className="bg-primary-foreground/15 text-primary-foreground">
@@ -711,8 +597,7 @@ function Player({
 					</Button>
 				</form>
 			</div>
-			{/* Live, and there from the start, so a screen reader says how each
-			Save goes. */}
+			{/* In the page from the start: a live region added later isn't announced. */}
 			<table
 				hidden={!!problem}
 				aria-label="Made from this Source"
@@ -815,15 +700,11 @@ function DoneSheet({
 		: saves.length
 			? "Delete waits until the Saves from this Source are saved."
 			: "";
-	const deleteSource = async () => {
+	const deleteAndLeave = async () => {
 		setDeleting(true);
 		setProblem("");
 		try {
-			const response = await fetch(
-				`/api/sources?${new URLSearchParams({ path })}`,
-				{ method: "DELETE" },
-			);
-			if (!response.ok) throw new Error((await response.text()).trim());
+			await deleteSource(path);
 			onLeave();
 		} catch (error) {
 			setProblem((error as Error).message);
@@ -838,7 +719,7 @@ function DoneSheet({
 					<AlertDialogTitle>Done with this Source?</AlertDialogTitle>
 					<AlertDialogDescription>
 						{moments
-							? `${moments} ${moments === 1 ? "Moment" : "Moments"} came from it. They keep playing after the Source is gone.`
+							? `${plural(moments, "Moment")} came from it. They keep playing after the Source is gone.`
 							: "No Moments came from it."}
 					</AlertDialogDescription>
 				</AlertDialogHeader>
@@ -863,33 +744,13 @@ function DoneSheet({
 					<Button
 						variant="destructive"
 						disabled={!!waitingFor || deleting}
-						onClick={deleteSource}
+						onClick={deleteAndLeave}
 					>
 						Delete the Source
 					</Button>
 				</AlertDialogFooter>
 			</AlertDialogContent>
 		</AlertDialog>
-	);
-}
-
-export function KeyHint({
-	children,
-	className,
-}: {
-	children: React.ReactNode;
-	className?: string;
-}) {
-	return (
-		<kbd
-			aria-hidden
-			className={cn(
-				"rounded bg-foreground/10 px-1 font-normal font-sans text-[10px] text-muted-foreground pointer-coarse:hidden",
-				className,
-			)}
-		>
-			{children}
-		</kbd>
 	);
 }
 
@@ -920,7 +781,7 @@ function Edges({
 				const name = edge === "start" ? "Start" : "End";
 				const markKey = edge === "start" ? "I" : "O";
 				const step = edge === "start" ? "a keyframe" : "a frame it can end on";
-				const about = `about ${FAR[edge]} s`;
+				const about = `about ${FAR_SECONDS[edge]} s`;
 				const edgeTime = marks[edge];
 				const selected = edgeTime !== undefined && marks.edge === edge;
 				return (
@@ -1054,8 +915,6 @@ function EdgeTime({
 	);
 }
 
-// AudioPicker lists a Source's audio tracks, with the one playing, track, and
-// gives onPick the one picked, each counted from 0.
 function AudioPicker({
 	tracks,
 	track,
@@ -1065,13 +924,17 @@ function AudioPicker({
 	track: number;
 	onPick: (track: number) => void;
 }) {
-	const items = tracks.map((t, i) => ({ label: trackName(t), value: i }));
+	const items = tracks.map((audioTrack, index) => ({
+		label: trackName(audioTrack),
+		value: index,
+	}));
 	return (
 		<Select
 			items={items}
 			value={track}
-			// Picking the track playing again, too, calls this.
-			onValueChange={(n) => n !== null && n !== track && onPick(n)}
+			onValueChange={(picked) =>
+				picked !== null && picked !== track && onPick(picked)
+			}
 		>
 			<SelectTrigger size="sm" aria-label="Audio track">
 				<SelectValue />
@@ -1087,228 +950,17 @@ function AudioPicker({
 	);
 }
 
-// Languages' names, in the page's language.
 const languages = new Intl.DisplayNames("en", { type: "language" });
 
-// trackName names an audio track by its language, codec and channels, such as
-// "English · E-AC-3 5.1".
 function trackName({ language, codec, channels }: AudioTrack) {
 	const layout =
 		{ 1: "mono", 2: "stereo", 6: "5.1", 7: "6.1", 8: "7.1" }[channels] ??
 		`${channels} channels`;
 	let name = "";
 	try {
-		// und is undetermined
 		if (language && language !== "und") name = languages.of(language) ?? "";
 	} catch {
-		name = language ?? ""; // a tag that isn't a language's
+		name = language ?? "";
 	}
 	return [name, `${codec} ${layout}`].filter(Boolean).join(" · ");
-}
-
-// The width of the seek bar's hover tip, in CSS pixels: its thumbnail is 320
-// pixels wide, for screens with two pixels to each.
-const TIP_WIDTH = 160;
-
-// SeekBar shows time out of duration, in seconds of the own time of the Source
-// at path, with the marks, and seeks to the spot clicked. Hovering over a spot
-// shows its time and a thumbnail of the keyframe at or before it (media.go).
-export function SeekBar({
-	path,
-	time,
-	duration,
-	marks,
-	made,
-	was,
-	onSeek,
-}: {
-	path: string;
-	time: number;
-	duration: number;
-	marks: Marks;
-	made: Made[];
-	was?: Stretch;
-	onSeek: (time: number) => void;
-}) {
-	// The spot hovered over, and where its thumbnail goes, along the bar.
-	const [hover, setHover] = useState<{ time: number; left: number }>();
-	const thumbnail = useLatestImage(
-		hover &&
-			`/api/source/thumbnail?${new URLSearchParams({ path, at: hover.time.toFixed(3) })}`,
-	);
-	const along = (t: number) => `${duration ? (t / duration) * 100 : 0}%`;
-	return (
-		<div
-			role="slider"
-			tabIndex={-1}
-			aria-label="Seek"
-			aria-valuemin={0}
-			aria-valuemax={duration}
-			aria-valuenow={time}
-			aria-valuetext={clock(time, duration)}
-			title="J and L jump 10 s; ← and → step a frame while paused, and 5 s while playing, until an edge is marked, which they then move"
-			onPointerDown={(event) => {
-				const bar = event.currentTarget.getBoundingClientRect();
-				onSeek(((event.clientX - bar.left) / bar.width) * duration);
-			}}
-			onPointerMove={(event) => {
-				if (!duration) return; // no spot has a time until the Source opens
-				const bar = event.currentTarget.getBoundingClientRect();
-				// By whole pixels, so a spot hovered over again has its
-				// thumbnail cached.
-				const x = Math.round(event.clientX - bar.left);
-				setHover({
-					time: (Math.min(Math.max(x, 0), bar.width) / bar.width) * duration,
-					left: Math.min(Math.max(x, TIP_WIDTH / 2), bar.width - TIP_WIDTH / 2),
-				});
-			}}
-			onPointerLeave={() => setHover(undefined)}
-			className="relative h-10 cursor-pointer rounded-md bg-foreground/5 text-xs tabular-nums"
-		>
-			{made.map(({ key, start, end, save }) => (
-				<div
-					key={key}
-					aria-hidden
-					className={cn(
-						"absolute bottom-0 h-1 rounded-full",
-						save?.state === "failed"
-							? "bg-destructive/70"
-							: save
-								? "bg-emerald-400/30"
-								: "bg-emerald-400/70",
-					)}
-					style={{ left: along(start), width: along(end - start) }}
-				/>
-			))}
-			{was && (
-				<div
-					aria-hidden
-					className="absolute inset-y-1 rounded-sm border border-foreground/50 border-dashed"
-					style={{ left: along(was.start), width: along(was.end - was.start) }}
-				/>
-			)}
-			{marks.start !== undefined && marks.end !== undefined && (
-				<div
-					aria-hidden
-					className="absolute inset-y-0 bg-primary/30"
-					style={{
-						left: along(marks.start),
-						width: along(marks.end - marks.start),
-					}}
-				/>
-			)}
-			{(["start", "end"] as const).map((edge) => {
-				const at = marks[edge];
-				return (
-					at !== undefined && (
-						<div
-							key={edge}
-							aria-hidden
-							className="absolute inset-y-0 w-[3px] -translate-x-1/2 bg-primary"
-							style={{ left: along(at) }}
-						/>
-					)
-				);
-			})}
-			<div
-				aria-hidden
-				className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_6px_white]"
-				style={{ left: along(time) }}
-			/>
-			{hover && (
-				<div
-					aria-hidden
-					className="pointer-events-none absolute bottom-full z-10 mb-2 -translate-x-1/2 overflow-hidden rounded-md border bg-black text-center text-white"
-					style={{ left: hover.left, width: TIP_WIDTH }}
-				>
-					{thumbnail ? (
-						<img
-							src={thumbnail}
-							alt=""
-							className="aspect-video w-full object-contain"
-						/>
-					) : (
-						<div className="aspect-video" />
-					)}
-					<div className="py-0.5">{clock(hover.time, duration)}</div>
-				</div>
-			)}
-		</div>
-	);
-}
-
-// framesAround asks the server where a Moment of the Source at path can start
-// and end over each of spans (media.go), in one list.
-export async function framesAround(
-	path: string,
-	spans: Span[],
-	signal: AbortSignal,
-): Promise<Frames> {
-	const all = await Promise.all(
-		spans.map(([at, to]) =>
-			getJSON<Frames>(
-				`/api/source/frames?${new URLSearchParams({ path, at: String(at), to: String(to) })}`,
-				signal,
-			),
-		),
-	);
-	return {
-		keyframes: all.flatMap((f) => f.keyframes),
-		cleanEnds: all.flatMap((f) => f.cleanEnds),
-	};
-}
-
-// useLatestImage loads the image at url, and returns the URL of the latest one
-// loaded, until url is undefined. While one loads, a newer url waits for it
-// rather than piling up, since the pointer moves faster than the Umbrel makes
-// thumbnails.
-function useLatestImage(url?: string) {
-	const [loaded, setLoaded] = useState<string>();
-	const wanted = useRef(url);
-	const loading = useRef(false);
-	useEffect(() => {
-		wanted.current = url;
-		if (!url) setLoaded(undefined);
-		if (!url || loading.current) return;
-		const load = (src: string) => {
-			loading.current = true;
-			const image = new Image();
-			image.onload = () => {
-				if (wanted.current) setLoaded(src);
-				next(src);
-			};
-			image.onerror = () => next(src);
-			image.src = src;
-		};
-		const next = (done: string) => {
-			loading.current = false;
-			if (wanted.current && wanted.current !== done) load(wanted.current);
-		};
-		load(url);
-	}, [url]);
-	return loaded;
-}
-
-export function formatLength(seconds: number) {
-	const whole = Math.round(seconds);
-	const [hours, minutes, rest] = [
-		Math.floor(whole / 3600),
-		Math.floor(whole / 60) % 60,
-		whole % 60,
-	];
-	const two = (part: number) => String(part).padStart(2, "0");
-	return hours
-		? `${hours}:${two(minutes)}:${two(rest)}`
-		: `${minutes}:${two(rest)}`;
-}
-
-export function clock(seconds: number, duration: number, hundredths = false) {
-	return new Date(seconds * 1000)
-		.toISOString()
-		.slice(duration < 3600 ? 14 : 11, hundredths ? 22 : 19);
-}
-
-export function toggle(video: HTMLVideoElement | null) {
-	if (video?.paused) video.play().catch(() => {});
-	else video?.pause();
 }

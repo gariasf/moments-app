@@ -1,18 +1,17 @@
-// usage: node web/checks/plays.mjs <the URL umbrel/host-run.sh start prints>
 import { execFileSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { onUmbrel, runPage } from "./harness.mjs";
 
 const SOURCE = "Downloads/metube/Stand-in VP9.webm";
-const START_S = 10;
-const LENGTH_S = 3;
-const SAVES_TIMEOUT_S = 120;
-const PAGE_TIMEOUT_S = 120;
+const START_SECONDS = 10;
+const LENGTH_SECONDS = 3;
+const SAVES_TIMEOUT_SECONDS = 120;
+const PAGE_TIMEOUT_SECONDS = 120;
 const PREFIX = "play-check-";
 const LOOPS_BEFORE_HIDING = 2;
 const LOOPS_BEFORE_CLOSING = 3;
 const HIDDEN_MS = 3000;
-const TOLERANCE_S = 1;
+const TOLERANCE_SECONDS = 1;
 
 const url = process.argv[2];
 if (!url) {
@@ -25,8 +24,8 @@ const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
 	encoding: "utf8",
 }).trim();
 const moments = `/home/umbrel/moments-check/${branch}/Moments`;
-const api = async (path, init) => {
-	const response = await fetch(new URL(`api/${path}`, url), init);
+const api = async (path, request) => {
+	const response = await fetch(new URL(`api/${path}`, url), request);
 	if (!response.ok)
 		throw new Error(`${response.status} ${(await response.text()).trim()}`);
 	return response.status === 204 ? undefined : response.json();
@@ -39,9 +38,9 @@ const titles = Object.fromEntries(
 onUmbrel(`rm -f ${moments}/${PREFIX}*.mp4`);
 const framesAt = (at) =>
 	api(`source/frames?${new URLSearchParams({ path: SOURCE, at })}`);
-const startSeconds = Math.max(...(await framesAt(START_S)).keyframes);
+const startSeconds = Math.max(...(await framesAt(START_SECONDS)).keyframes);
 const endSeconds = Math.max(
-	...(await framesAt(startSeconds + LENGTH_S)).cleanEnds,
+	...(await framesAt(startSeconds + LENGTH_SECONDS)).cleanEnds,
 );
 for (const title of Object.values(titles))
 	await api("saves", {
@@ -54,7 +53,7 @@ for (const title of Object.values(titles))
 		}),
 	});
 for (
-	const deadline = Date.now() + SAVES_TIMEOUT_S * 1000;
+	const deadline = Date.now() + SAVES_TIMEOUT_SECONDS * 1000;
 	;
 	await sleep(1000)
 ) {
@@ -66,7 +65,9 @@ for (
 		throw new Error(`the Save of ${failed.title} failed: ${failed.error}`);
 	if (!checkSaves.length) break;
 	if (Date.now() > deadline)
-		throw new Error(`Saves still on their way after ${SAVES_TIMEOUT_S} s`);
+		throw new Error(
+			`Saves still on their way after ${SAVES_TIMEOUT_SECONDS} s`,
+		);
 }
 const library = await api("moments");
 const identities = Object.fromEntries(
@@ -80,7 +81,7 @@ const runs = await runPage(
 	`play.html?${new URLSearchParams({ ...titles, loopsBeforeHiding: LOOPS_BEFORE_HIDING, loopsBeforeClosing: LOOPS_BEFORE_CLOSING, hiddenMs: HIDDEN_MS })}`,
 	undefined,
 	url,
-	PAGE_TIMEOUT_S,
+	PAGE_TIMEOUT_SECONDS,
 );
 const logged = onUmbrel(
 	`cat ${moments}/.moments/plays.jsonl 2>/dev/null || true`,
@@ -108,7 +109,7 @@ for (const engine of engines) {
 		lines.length !== 2 &&
 			`${lines.length} reports logged, want 2: on hiding and on closing`,
 		last &&
-			Math.abs(last.watched_s - results.watchedSeconds) > TOLERANCE_S &&
+			Math.abs(last.watched_s - results.watchedSeconds) > TOLERANCE_SECONDS &&
 			`${last.watched_s} s watched logged, ${results.watchedSeconds.toFixed(3)} s played`,
 		last?.listened_s !== 0 && `${last?.listened_s} s listened logged, want 0`,
 		last?.loops !== results.loops &&

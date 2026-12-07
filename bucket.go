@@ -17,25 +17,14 @@ import (
 	"time"
 )
 
-// A bucket is the share links' bucket at Cloudflare, reached over its S3 API
-// by exact key. It never lists.
+var bucketAnswerTimeout = time.Minute
+
 type bucket struct {
 	endpoint, name, accessKeyID, secret, hostname string
+	client                                        *http.Client
 }
 
-// readBucket reads the bucket's credential from share.env in the app data
-// folder data. It's nil when there's no such file: sharing isn't set up. The
-// file holds one NAME=value a line, the value bare or in single or double
-// quotes, names other than these five ignored:
-//
-//	SHARE_R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
-//	SHARE_BUCKET=<the bucket's name>
-//	SHARE_R2_ACCESS_KEY_ID=<the credential's key>
-//	SHARE_R2_SECRET_ACCESS_KEY=<the credential's secret>
-//	SHARE_HOSTNAME=<the hostname share links are under>
-//
-// Neither the key nor the secret is logged or sent to the page, nor put in
-// an error.
+// Neither the key nor the secret goes into a log, an error or a response.
 func readBucket(data string) (*bucket, error) {
 	text, failure := os.ReadFile(filepath.Join(data, "share.env"))
 	if errors.Is(failure, fs.ErrNotExist) {
@@ -62,17 +51,18 @@ func readBucket(data string) (*bucket, error) {
 	if missing != nil {
 		return nil, fmt.Errorf("share.env has no %s", strings.Join(missing, ", "))
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = bucketAnswerTimeout
 	return &bucket{
 		endpoint:    strings.TrimRight(values["SHARE_R2_ENDPOINT"], "/"),
 		name:        values["SHARE_BUCKET"],
 		accessKeyID: values["SHARE_R2_ACCESS_KEY_ID"],
 		secret:      values["SHARE_R2_SECRET_ACCESS_KEY"],
 		hostname:    values["SHARE_HOSTNAME"],
+		client:      &http.Client{Transport: transport},
 	}, nil
 }
 
-// put stores sizeBytes from body as key, of the type contentType, in one
-// request, telling sentBytes, when given, how many have gone so far.
 func (shareBucket *bucket) put(callContext context.Context, key string, body io.Reader, sizeBytes int64, contentType string, sentBytes func(int64)) error {
 	if sentBytes != nil {
 		body = &countingReader{Reader: body, sentBytes: sentBytes}
@@ -84,7 +74,6 @@ func (shareBucket *bucket) put(callContext context.Context, key string, body io.
 	return response.Body.Close()
 }
 
-// get reads the object key whole, failing with fs.ErrNotExist when there's none.
 func (shareBucket *bucket) get(callContext context.Context, key string) ([]byte, error) {
 	response, failure := shareBucket.send(callContext, "GET", key, nil, 0, "")
 	if failure != nil {
@@ -105,7 +94,6 @@ func (shareBucket *bucket) has(callContext context.Context, key string) (bool, e
 	return true, response.Body.Close()
 }
 
-// remove removes the object key, if it's there.
 func (shareBucket *bucket) remove(callContext context.Context, key string) error {
 	response, failure := shareBucket.send(callContext, "DELETE", key, nil, 0, "")
 	if failure != nil {
@@ -129,7 +117,7 @@ func (shareBucket *bucket) send(callContext context.Context, method, key string,
 	signed := []string{"host", "x-amz-content-sha256", "x-amz-date"}
 	request.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s/auto/s3/aws4_request, SignedHeaders=%s, Signature=%s",
 		shareBucket.accessKeyID, amzDate[:8], strings.Join(signed, ";"), signature(request, signed, shareBucket.secret, "auto")))
-	response, failure := http.DefaultClient.Do(request)
+	response, failure := shareBucket.client.Do(request)
 	if failure != nil {
 		return nil, failure
 	}
@@ -143,10 +131,7 @@ func (shareBucket *bucket) send(callContext context.Context, method, key string,
 	return nil, fmt.Errorf("the bucket answered %s to %s %s", response.Status, method, key)
 }
 
-// signature signs request, which has no query, with AWS Signature Version 4
-// for S3 in region, over the headers named in signedHeaders, lowercase and
-// sorted, and the payload hash and time in its X-Amz-Content-Sha256 and
-// X-Amz-Date.
+// request has no query; signedHeaders are lowercase and sorted.
 func signature(request *http.Request, signedHeaders []string, secret, region string) string {
 	amzDate := request.Header.Get("X-Amz-Date")
 	if len(amzDate) < len("20060102") {

@@ -1,7 +1,6 @@
 .DS_Store
 .env
 .env.*
-!.env.example
 .claude/worktrees/
 .claude/settings.local.json
 .claude/scheduled_tasks.lock

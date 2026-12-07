@@ -26,11 +26,11 @@
 	<body>
 		<iframe id="app" title="Moments" allow="autoplay; picture-in-picture"></iframe>
 		<script type="module">
-			const params = new URLSearchParams(location.search);
-			const engine = params.get("engine");
-			const [title, nextTitle] = params.getAll(engine);
-			const hiddenMs = Number(params.get("hiddenMs"));
-			const maxGapMs = Number(params.get("maxGapMs"));
+			const parameters = new URLSearchParams(location.search);
+			const engine = parameters.get("engine");
+			const [title, nextTitle] = parameters.getAll(engine);
+			const hiddenMs = Number(parameters.get("hiddenMs"));
+			const maxGapMs = Number(parameters.get("maxGapMs"));
 			const frame = document.getElementById("app");
 			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -53,7 +53,6 @@
 			await loaded;
 			const app = frame.contentWindow;
 			const appDocument = frame.contentDocument;
-			// Chrome plays unmuted without a tap only at volume 0; WebKit would suspend that once hidden, so its runner mutes the page instead.
 			if (!window.webkit) {
 				const play = app.HTMLMediaElement.prototype.play;
 				app.HTMLMediaElement.prototype.play = function () {
@@ -73,7 +72,6 @@
 					[playerVideo, "play", () => eventCounts.play++],
 					[sound, "play", () => eventCounts.soundPlay++],
 				];
-				// iOS pauses an audible <video> before the page hears a lock, and after it hears an app switch.
 				if (pauseWhen === "lock" && !playerVideo.muted) playerVideo.pause();
 				for (const [element, eventName, listener] of listeners) element.addEventListener(eventName, listener);
 				await setHidden(true);

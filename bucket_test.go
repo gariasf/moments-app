@@ -18,11 +18,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSaysWhetherSharingIsSetUp(t *testing.T) {
 	home, _ := newHome(t)
-	data := filepath.Join(home, "../data")
+	data := appData(home)
 	if page := strings.TrimSpace(get(t, serve(t, home).URL+"/api/sharing", "application/json")); page != `{"setUp":false}` {
 		t.Errorf("without share.env: %s", page)
 	}
@@ -108,8 +109,37 @@ func TestRefusedWithTheWrongSecret(t *testing.T) {
 	}
 }
 
-// The example "GET Object" in AWS's Signature Version 4 documentation for
-// S3, with its credential, date and signature.
+func TestAnUnansweredShareCopyLetsTheSaveBehindItRun(t *testing.T) {
+	minute := bucketAnswerTimeout
+	bucketAnswerTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { bucketAnswerTimeout = minute })
+	home, _ := newHome(t)
+	fake := newFakeBucket(t, appData(home))
+	momentToShare(t, home, "Rain on the window", "-ac", "2")
+	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "6", "-c:v", "libx264", "-bf", "0", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac")
+	sent := make(chan struct{})
+	var sends atomic.Int32
+	fake.before("PUT", func(key string) {
+		if strings.HasSuffix(key, ".mp4") && sends.Add(1) == 1 {
+			close(sent)
+			<-t.Context().Done()
+		}
+	})
+	server := serve(t, home)
+	postLink(t, server, "Rain on the window", `{}`)
+	select {
+	case <-sent:
+	case <-time.After(time.Minute):
+		t.Fatalf("after the link was made the bucket holds %q, never a share copy sent", fake.keys())
+	}
+
+	postSave(t, server, map[string]any{"path": "Videos/Clip.mkv", "start": 2.5, "end": 3.5, "title": "Clip"})
+	waitForSaves(t, server)
+	if listed := linksOf(t, server, "Rain on the window"); listed[0].State != "waiting" {
+		t.Errorf("once the Save behind it was made the links are %+v, want the unanswered share copy waiting to be sent again", listed)
+	}
+}
+
 func TestSignsAsAWSDocuments(t *testing.T) {
 	request := httptest.NewRequest("GET", "https://examplebucket.s3.amazonaws.com/test.txt", nil)
 	request.Header.Set("Range", "bytes=0-9")
@@ -152,17 +182,12 @@ type fakeObject struct {
 	contentType string
 }
 
-// A fakeBucket speaks the S3 calls the app makes, by exact key, for the
-// credential it writes to share.env in the app data folder data. It refuses
-// a request whose signature isn't that credential's, and fails the test on
-// a listing. While refusing it drops each connection unanswered.
 type fakeBucket struct {
 	data, accessKeyID, secret string
 	mutex                     sync.Mutex
 	objects                   map[string]fakeObject
 	calls                     []string
-	beforePut                 func(key string)
-	beforeDelete              func(key string)
+	hooks                     map[string]func(key string)
 	// afterDelete runs with mutex held.
 	afterDelete func(key string)
 	refusing    atomic.Bool
@@ -171,12 +196,18 @@ type fakeBucket struct {
 
 func newFakeBucket(t *testing.T, data string) *fakeBucket {
 	t.Helper()
-	fake := &fakeBucket{data: data, accessKeyID: "FAKEKEYID0123456789", secret: "fake-secret-0123456789", objects: map[string]fakeObject{}}
+	fake := &fakeBucket{data: data, accessKeyID: "FAKEKEYID0123456789", secret: "fake-secret-0123456789", objects: map[string]fakeObject{}, hooks: map[string]func(string){}}
 	if failure := os.MkdirAll(data, 0o755); failure != nil {
 		t.Fatal(failure)
 	}
 	fake.listen(t)
 	return fake
+}
+
+func (fake *fakeBucket) before(method string, hook func(key string)) {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.hooks[method] = hook
 }
 
 // A server stopped with Close keeps its share loop, so it must lose the bucket's address.
@@ -199,11 +230,25 @@ func (fake *fakeBucket) listen(t *testing.T) {
 			http.Error(writer, "SignatureDoesNotMatch", http.StatusForbidden)
 			return
 		}
-		if request.Method == "PUT" && fake.beforePut != nil {
-			fake.beforePut(key)
+		body, failure := io.ReadAll(request.Body)
+		if failure != nil {
+			http.Error(writer, failure.Error(), http.StatusBadRequest)
+			return
 		}
-		if request.Method == "DELETE" && fake.beforeDelete != nil {
-			fake.beforeDelete(key)
+		fake.mutex.Lock()
+		hook := fake.hooks[request.Method]
+		fake.mutex.Unlock()
+		if hook != nil {
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				hook(key)
+			}()
+			// A hook still holding its request when the test ends would keep the server from closing.
+			select {
+			case <-returned:
+			case <-t.Context().Done():
+			}
 		}
 		if fake.refusing.Load() {
 			if connection, _, failure := http.NewResponseController(writer).Hijack(); failure == nil {
@@ -217,11 +262,6 @@ func (fake *fakeBucket) listen(t *testing.T) {
 		object, stored := fake.objects[key]
 		switch request.Method {
 		case "PUT":
-			body, failure := io.ReadAll(request.Body)
-			if failure != nil {
-				http.Error(writer, failure.Error(), http.StatusBadRequest)
-				return
-			}
 			fake.objects[key] = fakeObject{body, request.Header.Get("Content-Type")}
 		case "GET", "HEAD":
 			if !stored {
@@ -254,6 +294,11 @@ func (fake *fakeBucket) empty() {
 	clear(fake.objects)
 }
 
+func (fake *fakeBucket) emptied() ([]string, bool) {
+	keys := fake.keys()
+	return keys, len(keys) == 0
+}
+
 var authorization = regexp.MustCompile(`^AWS4-HMAC-SHA256 Credential=([^/]+)/\d{8}/([^/]+)/s3/aws4_request, SignedHeaders=([a-z0-9;-]+), Signature=([0-9a-f]{64})$`)
 
 func (fake *fakeBucket) signedBy(request *http.Request) bool {
@@ -280,6 +325,12 @@ func (fake *fakeBucket) callsOn(token string) []string {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	return slices.DeleteFunc(slices.Clone(fake.calls), func(call string) bool { return !strings.HasSuffix(call, "/"+token) })
+}
+
+func (fake *fakeBucket) served(call string) int {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	return len(slices.DeleteFunc(slices.Clone(fake.calls), func(served string) bool { return served != call }))
 }
 
 func (fake *fakeBucket) keys() []string {

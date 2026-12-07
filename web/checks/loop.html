@@ -22,8 +22,8 @@
 		<p id="status"></p>
 		<div id="stage"></div>
 		<script type="module">
-			const params = new URLSearchParams(location.search);
-			const loops = Number(params.get("loops"));
+			const parameters = new URLSearchParams(location.search);
+			const loops = Number(parameters.get("loops"));
 			const status = document.getElementById("status");
 			const stage = document.getElementById("stage");
 			const canvas = document.createElement("canvas");
@@ -63,20 +63,20 @@
 						clearTimeout(timer);
 						video.removeAttribute("src");
 						video.load();
-						resolve({ title, error, firstTimeS: first?.timeS, frameMs: median(gaps), wraps });
+						resolve({ title, error, firstTimeSeconds: first?.timeSeconds, frameMs: median(gaps), wraps });
 					};
 					const timer = setTimeout(() => finish(`${wraps.length} of ${loops} passes in ${timeoutMs} ms`), timeoutMs);
 					const onFrame = (now, { mediaTime }) => {
-						if (!first) first = { timeS: mediaTime, image: image(video) };
-						else if (mediaTime < previous.timeS) {
+						if (!first) first = { timeSeconds: mediaTime, image: image(video) };
+						else if (mediaTime < previous.timeSeconds) {
 							wraps.push({
 								seamMs: Math.round(now - previous.now),
-								restartTimeS: mediaTime,
+								restartTimeSeconds: mediaTime,
 								difference: Number(difference(image(video), first.image).toFixed(2)),
 							});
 							if (wraps.length === loops) return finish();
 						} else gaps.push(now - previous.now);
-						previous = { timeS: mediaTime, now };
+						previous = { timeSeconds: mediaTime, now };
 						handle = video.requestVideoFrameCallback(onFrame);
 					};
 					handle = video.requestVideoFrameCallback(onFrame);
@@ -91,8 +91,8 @@
 			}
 
 			const results = [];
-			for (const title of params.get("titles").split(",")) {
-				results.push(await watch(title, Number(params.get("timeoutMs"))));
+			for (const title of parameters.get("titles").split(",")) {
+				results.push(await watch(title, Number(parameters.get("timeoutMs"))));
 			}
 			status.textContent = "Done";
 			await post({ results });

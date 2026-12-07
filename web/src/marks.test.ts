@@ -4,6 +4,8 @@ import {
 	around,
 	clear,
 	type Frames,
+	isModified,
+	lastFrame,
 	type Marks,
 	type Nudge,
 	noMarks,
@@ -18,8 +20,6 @@ import {
 	typedSpan,
 } from "./marks.ts";
 
-// A movie's frames: keyframes 10.4 s apart, x264's and x265's longest gap, and
-// clean ends 1 to 11 frames apart at 24 fps.
 const keyframes = [0, 10.427, 20.854, 31.281, 41.708];
 const movie: Frames = {
 	keyframes,
@@ -28,20 +28,16 @@ const movie: Frames = {
 		22.729, 23.146, 23.604,
 	],
 };
-// The same movie without B-frames, where every frame is a clean end.
 const frame = (n: number) => n / 24;
 const everyFrame: Frames = {
 	keyframes,
 	cleanEnds: Array.from({ length: 60 * 24 }, (_, n) => frame(n)),
 };
-// A video whose time starts 10 s in, as some remuxes do, with keyframes 2 s
-// apart, as in web downloads.
 const late: Frames = {
 	keyframes: Array.from({ length: 10 }, (_, n) => 10 + 2 * n),
 	cleanEnds: Array.from({ length: 20 * 24 }, (_, n) => 10 + frame(n)),
 };
 
-// marked gives the marks after keys, each pressed with the playhead at a time.
 function marked(frames: Frames, ...keys: [key: string, playhead: number][]) {
 	return keys.reduce<Marks>(
 		(marks, [key, playhead]) => press(marks, key, playhead, frames),
@@ -49,9 +45,6 @@ function marked(frames: Frames, ...keys: [key: string, playhead: number][]) {
 	);
 }
 
-// listed gives the frames the server lists over a span of a Source with
-// frames: from the keyframe at or before its start, or else the first,
-// through its end (media.go).
 function listed({ keyframes, cleanEnds }: Frames, [at, to]: Span): Frames {
 	const from = keyframes.findLast((k) => k <= at) ?? keyframes[0];
 	return {
@@ -60,14 +53,11 @@ function listed({ keyframes, cleanEnds }: Frames, [at, to]: Span): Frames {
 	};
 }
 
-// nudgeOver nudges marks with the frames the server lists over the span the
-// nudge needs, if any.
 function nudgeOver(frames: Frames, marks: Marks, n: Nudge) {
 	const over = span(marks, n);
 	return nudge(marks, n, over ? listed(frames, over) : noFrames);
 }
 
-// nudged gives marks after nudges.
 function nudged(frames: Frames, marks: Marks, ...nudges: Nudge[]) {
 	return nudges.reduce((m, n) => nudgeOver(frames, m, n).marks, marks);
 }
@@ -86,7 +76,6 @@ test("I marks the start on the keyframe at or before the playhead, and says how 
 	for (const { playhead, start, note } of [
 		{ playhead: 25.3, start: 20.854, note: "4.4 s before you pressed I" },
 		{ playhead: 31.2, start: 20.854, note: "10.3 s before you pressed I" },
-		// On the keyframe, by the middle of its frame.
 		{ playhead: 20.875, start: 20.854, note: "" },
 	])
 		assert.deepEqual(
@@ -99,7 +88,7 @@ test("I marks the start on the keyframe at or before the playhead, and says how 
 test("O marks the end on the latest clean end at or before the playhead", () => {
 	for (const { frames, playhead, end } of [
 		{ frames: movie, playhead: 22.2, end: 22.021 },
-		{ frames: movie, playhead: 22.375, end: 22.354 }, // on a clean end
+		{ frames: movie, playhead: 22.375, end: 22.354 },
 		{ frames: movie, playhead: 23.9, end: 23.604 },
 		{ frames: everyFrame, playhead: frame(530.5), end: frame(530) },
 	])
@@ -159,8 +148,6 @@ test("I or O again moves that edge, as the marks loop", () => {
 		loop: true,
 		note: "4.4 s before you pressed I",
 	});
-	// A start after the end leaves no Moment, so the end goes, and the loop
-	// with it; an end before the start puts the start 30 s back, as with none.
 	assert.deepEqual(marked(everyFrame, ...marks, ["i", 43]), {
 		start: 41.708,
 		end: undefined,
@@ -196,7 +183,6 @@ test("\\ turns the loop off and on, with both edges marked", () => {
 		marked(everyFrame, ...both, ["\\", 30], ["\\", 31]),
 		marked(everyFrame, ...both),
 	);
-	// With an edge unmarked, there's nothing to loop.
 	assert.deepEqual(
 		marked(everyFrame, ["i", 25.3], ["\\", 26]),
 		marked(everyFrame, ["i", 25.3]),
@@ -206,21 +192,17 @@ test("\\ turns the loop off and on, with both edges marked", () => {
 
 test("A seek away from the marks stops the loop and keeps the marks", () => {
 	const looping = marked(everyFrame, ["i", 25.3], ["o", frame(800.5)]);
-	// The playhead is a frame's middle, so on the end's frame it's past the
-	// end: the loop goes back to the start from there, so that's away too.
 	for (const playhead of [20.8, frame(800.5), 50])
 		assert.deepEqual(
 			seek(looping, playhead),
 			{ ...looping, loop: false },
 			`to ${playhead} s`,
 		);
-	// From the start's frame to the one before the end's, it loops on.
 	for (const playhead of [20.875, 25, frame(799.5)])
 		assert.deepEqual(seek(looping, playhead), looping, `to ${playhead} s`);
 });
 
 test("Before the Source's first frame, I marks the start on it and O does nothing", () => {
-	// As the server lists them around a time before the first frame.
 	const beforeFirst: Frames = { keyframes: [10], cleanEnds: [] };
 	assert.deepEqual(marked(beforeFirst, ["i", 5]), {
 		start: 10,
@@ -258,7 +240,6 @@ test("Tab switches the edge the arrows move, once an edge is marked", () => {
 		both,
 	);
 	assert.equal(marked(everyFrame, ["i", 25.3], ["tab", 26]).edge, "end");
-	// With no edge to move, Tab is the page's, which moves the focus.
 	assert.equal(press(noMarks, "tab", 26, everyFrame), noMarks);
 });
 
@@ -268,7 +249,7 @@ test("← and → move the start one keyframe, and stop at the Source's first an
 		...marks,
 		start: 31.281,
 		edge: "start",
-		note: "", // the start is no longer where I put it
+		note: "",
 	});
 	for (const { nudges, start } of [
 		{ nudges: [on, on], start: 41.708 },
@@ -282,7 +263,6 @@ test("← and → move the start one keyframe, and stop at the Source's first an
 			start,
 			nudges.map((n) => (n.by < 0 ? "←" : "→")).join(""),
 		);
-	// On a Source whose time starts 10 s in, keyframes 2 s apart.
 	const lateMarks = marked(late, ["i", 13], ["o", 29.9]);
 	assert.equal(nudged(late, lateMarks, back, back).start, 10);
 	assert.equal(nudged(late, lateMarks, on).start, 14);
@@ -303,18 +283,15 @@ test("← and → move the end one clean end, and stop at the Source's last fram
 			end,
 			nudges.map((n) => (n.by < 0 ? "←" : "→")).join(""),
 		);
-	// Where every frame is a clean end, a frame.
 	const everyMarks = marked(everyFrame, ["i", 25.3], ["o", frame(800.5)]);
 	assert.equal(nudged(everyFrame, everyMarks, endBack).end, frame(799));
 	assert.equal(nudged(everyFrame, everyMarks, endOn).end, frame(801));
 });
 
 test("⇧← and ⇧→ move the start to the keyframe at or before 10 s away, by one keyframe at least", () => {
-	// Keyframes 10.4 s apart: one each time.
 	const marks = marked(everyFrame, ["i", 25.3], ["o", frame(1300.5)]);
 	assert.equal(nudged(everyFrame, marks, farOn).start, 31.281);
 	assert.equal(nudged(everyFrame, marks, farBack).start, 10.427);
-	// Keyframes 2 s apart, from 10 s: 10 s, and back no further than the first.
 	const lateMarks = marked(late, ["i", 15], ["o", 29.9]);
 	assert.equal(nudged(late, lateMarks, farOn).start, 24);
 	assert.equal(nudged(late, lateMarks, farOn, farBack).start, 14);
@@ -327,7 +304,6 @@ test("⇧← and ⇧→ move the end to the clean end at or before 1 s away, by 
 	assert.equal(nudged(movie, marks, farEndOn, farEndOn).end, 23.604);
 	assert.equal(nudged(movie, marks, farEndOn, farEndBack).end, 21.729);
 	assert.equal(nudged(movie, marks, farEndBack).end, 20.979);
-	// Clean ends 1.5 s apart, as in a slideshow.
 	const slow: Frames = { keyframes: [0], cleanEnds: [0, 1.5, 3, 4.5] };
 	const slowMarks = marked(slow, ["i", 0.2], ["o", 1.6]);
 	assert.equal(nudged(slow, slowMarks, farEndOn).end, 3);
@@ -350,8 +326,6 @@ test("Without an edge, a nudge moves the edge selected, once it's marked", () =>
 	assert.equal(nudged(everyFrame, both, { by: -1 }).end, frame(1299));
 	const start = press(both, "tab", 30, everyFrame);
 	assert.equal(nudged(everyFrame, start, { by: 1 }).start, 31.281);
-	// With the end selected and unmarked, there's nothing to nudge, nor frames
-	// to ask for: the arrows step the playhead (Trimmer.tsx).
 	const end = marked(everyFrame, ["i", 25.3], ["tab", 26]);
 	assert.equal(span(end, { by: 1 }), undefined);
 	assert.deepEqual(nudge(end, { by: 1 }, everyFrame), { marks: end });
@@ -367,22 +341,18 @@ test("A nudge asks the preview to hold on the moved edge, then to play from the 
 		hold: frame(1299),
 		play: frame(1299) - 2,
 	});
-	// The loop stays as \ left it.
 	const unlooped = press(both, "\\", 30, everyFrame);
 	assert.equal(nudgeOver(everyFrame, unlooped, endBack).marks.loop, false);
-	// A Moment under 2 s long plays from its start.
 	const short = marked(movie, ["i", 21.2], ["o", 22.2]);
 	assert.deepEqual(nudgeOver(movie, short, endOn).preview, {
 		hold: 22.354,
 		play: 20.854,
 	});
-	// With the end unmarked, there's no loop.
 	const started = marked(everyFrame, ["i", 25.3]);
 	assert.deepEqual(nudgeOver(everyFrame, started, on), {
 		marks: { ...started, start: 31.281, note: "" },
 		preview: { hold: 31.281, play: 31.281 },
 	});
-	// A nudge with nowhere to go asks nothing.
 	const first = marked(everyFrame, ["i", 5], ["o", 9]);
 	assert.deepEqual(nudgeOver(everyFrame, first, back), { marks: first });
 });
@@ -440,6 +410,36 @@ test("The title to prefill is the Source's name and the start, to the second it'
 		prefill("Quantum Of Solace (2008)", 3723.5),
 		"Quantum Of Solace (2008) · 1:02:03",
 	);
+});
+
+test("A key press with a modifier isn't the screen's, but \\ with Alt and Shift with an arrow are", () => {
+	const pressed = (key: string, held: string[] = []) =>
+		isModified({
+			key,
+			metaKey: held.includes("Meta"),
+			ctrlKey: held.includes("Control"),
+			altKey: held.includes("Alt"),
+			shiftKey: held.includes("Shift"),
+		});
+	assert.deepEqual(
+		[
+			pressed("\\", ["Alt"]),
+			pressed("\\", ["Alt", "Shift"]),
+			pressed("ArrowLeft", ["Shift"]),
+			pressed("I", ["Shift"]),
+			pressed("i", ["Meta"]),
+			pressed("i", ["Control"]),
+			pressed("i"),
+		],
+		[false, false, false, true, true, true, false],
+	);
+});
+
+test("A stored end's last frame is the clean end before it, if there is one", () => {
+	assert.equal(lastFrame(movie, 20.896), 20.854);
+	assert.equal(lastFrame(movie, 21), 20.979);
+	assert.equal(lastFrame(movie, 20.854), undefined);
+	assert.equal(lastFrame({ keyframes, cleanEnds: [] }, 21), undefined);
 });
 
 test("A typed time reads in the clock's own format", () => {

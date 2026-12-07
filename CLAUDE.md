@@ -21,11 +21,11 @@ Planning lives on the wayfinder map issue
 
 ## Code
 
-- `main.go`: the Go server. It embeds the UI's build, so build `web/`
-  (`npm run build`) before any `go` command. Its tests run FFmpeg
-  7.1.5, which the Mac lacks, so there they run in the image's `test`
-  stage: `docker build -q --target test -t moments-test . && docker run
-  --rm -v "$PWD:/src" moments-test go test ./...`.
+- `*.go` at the root: the Go server. It embeds the UI's build, so
+  build `web/` (`npm run build`) before any `go` command. Its tests run
+  FFmpeg 7.1.5, which the Mac lacks, so there they run in the image's
+  `test` stage: `docker build -q --target test -t moments-test . &&
+  docker run --rm -v "$PWD:/src" moments-test go test ./...`.
 - `web/`: the UI. shadcn components come in with
   `npx shadcn@4.22.1 add <name>`, then `npx biome check --write`; the
   `shadcn` package stays out of `package.json` (its CSS is copied into
@@ -37,7 +37,8 @@ Planning lives on the wayfinder map issue
   runs the codec check and the Queue's switches, `node
   web/checks/share.mjs` the share page check over the Worker's handler,
   `node web/checks/trimmer.mjs <URL>` the
-  Trimmer check, `node web/checks/moments.mjs <URL>` the Moments
+  Trimmer check, `node web/checks/trimmer-screen.mjs <URL>` the
+  Trimmer's screen check, `node web/checks/moments.mjs <URL>` the Moments
   check, `node web/checks/plays.mjs <URL>` the Play check,
   `node web/checks/retrim.mjs <URL>` the re-trim check, and
   `node web/checks/background.mjs <URL>` the background check, through
@@ -47,9 +48,10 @@ Planning lives on the wayfinder map issue
   `node --test worker/worker.test.js`, its lint by `npx biome ci
   ../worker` from `web/`. `worker/examples/` holds one example of
   each bucket object, for the Worker's tests and the server's.
-- `umbrel/host-run.sh start|stop`: this branch's server on the Umbrel
-  host, against the real Home mounted read-only, at a localhost URL it
-  prints. The test set's paths stay on the Umbrel, out of the repo.
+- `umbrel/host-run.sh start|stop|restart [KILL]|iphone|share`: this
+  branch's server on the Umbrel host, against the real Home mounted
+  read-only, at a localhost URL it prints. The test set's paths stay
+  on the Umbrel, out of the repo.
   `umbrel/host-run.sh iphone` adds the iPhone check (`umbrel/iphone/`)
   to a started run, and the run's app beside it: pages on the LAN,
   until `stop`. `umbrel/host-run.sh share` gives a started run the

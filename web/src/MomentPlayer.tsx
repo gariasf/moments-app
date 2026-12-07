@@ -18,27 +18,30 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
+import { fileUrl, type Moment, posterUrl } from "./api";
+import { Poster } from "./Poster";
 import {
 	beginPlay,
+	clockOf,
 	deviceKind,
+	type MomentElement,
 	type Play,
+	queueIndexAfter,
 	reachEnd,
 	report,
 	seek,
-	timeUpdate,
-	type VideoClock,
+	tick,
 	withOffset,
 } from "./play";
 import { ShareDialog } from "./ShareDialog";
-import { type LibraryMoment, Toolbar, useShell } from "./Shell";
+import { useShell } from "./shellContext";
+import { Toolbar } from "./Toolbar";
 import { useTabTitle } from "./title";
 
 type IPhoneVideo = HTMLVideoElement & {
 	webkitEnterFullscreen?: () => void;
-	webkitPresentationMode?: string;
 	webkitSupportsPresentationMode?: (mode: string) => boolean;
 	webkitSetPresentationMode?: (mode: string) => void;
-	webkitCurrentPlaybackTargetIsWireless?: boolean;
 };
 
 // A Home Screen web app has pictureInPictureEnabled true where Picture in Picture fails (WebKit bug 303885).
@@ -48,30 +51,7 @@ const offersPictureInPicture = (element: IPhoneVideo) =>
 		? element.webkitSupportsPresentationMode("picture-in-picture")
 		: document.pictureInPictureEnabled === true;
 
-const posterOf = (title: string) =>
-	`/api/moments/${encodeURIComponent(title)}/poster`;
-
 const LOCK_PAUSE_GRACE_MS = 1000;
-
-const fileOf = (title: string) =>
-	`/api/moments/${encodeURIComponent(title)}/file`;
-
-type MomentElement = HTMLMediaElement &
-	Pick<
-		IPhoneVideo,
-		"webkitPresentationMode" | "webkitCurrentPlaybackTargetIsWireless"
-	>;
-
-const clockOf = (element: MomentElement): VideoClock => ({
-	timeSeconds: element.currentTime,
-	durationSeconds: element.duration,
-	visible: !document.hidden,
-	muted: element.muted,
-	pictureInPicture:
-		document.pictureInPictureElement === element ||
-		element.webkitPresentationMode === "picture-in-picture",
-	airPlay: element.webkitCurrentPlaybackTargetIsWireless === true,
-});
 
 // Mount it inside flushSync from the tap that opens it: play() must run within that tap for sound.
 export function MomentPlayer({
@@ -82,7 +62,9 @@ export function MomentPlayer({
 	onRetrim,
 	queueToggle,
 }: {
-	moments: LibraryMoment[];
+	moments: (Pick<Moment, "title" | "sourceName" | "identity"> & {
+		start?: number;
+	})[];
 	asQueue: boolean;
 	onClose: () => void;
 	onMove: (title: string) => void;
@@ -106,37 +88,27 @@ export function MomentPlayer({
 	const [pictureInPicture, setPictureInPicture] = useState(false);
 	const [pictureInPictureOffered, setPictureInPictureOffered] = useState(false);
 	const [problem, setProblem] = useState<{ index: number; message: string }>();
-	const { title, sourceName, identity } = moments[index];
+	const { title, sourceName, identity, start } = moments[index];
 	useTabTitle(title);
 	const counted = useRef<Play>(undefined);
-	const sendReport = () => {
-		const { identity } = moments[index];
-		const play = counted.current;
-		if (
-			!play ||
-			!identity ||
-			play.watchedSeconds + play.listenedSeconds + play.loops === 0
-		)
-			return;
-		navigator.sendBeacon(
-			"/api/plays",
-			JSON.stringify(
-				report(
-					play,
-					{ ...moments[index], identity },
-					deviceKind(navigator.userAgent, navigator.maxTouchPoints),
-				),
-			),
+	const sendReport = (play = counted.current) => {
+		const body = report(
+			play,
+			moments[index],
+			deviceKind(navigator.userAgent, navigator.maxTouchPoints),
 		);
+		if (body) navigator.sendBeacon("/api/plays", JSON.stringify(body));
 	};
 	const count = () => {
 		const element = elementHoldingMoment();
 		if (!counted.current || !element) return;
-		const clock = clockOf(element);
-		counted.current = timeUpdate(counted.current, clock);
-		if (!counted.current.ended) return;
-		sendReport();
-		counted.current = beginPlay(clock, withOffset(new Date()), asQueue);
+		const { ended, counting } = tick(
+			counted.current,
+			clockOf(element, document),
+			withOffset(new Date()),
+		);
+		if (ended) sendReport(ended);
+		counted.current = counting;
 	};
 	const endPlay = () => {
 		count();
@@ -154,7 +126,7 @@ export function MomentPlayer({
 			pausedByOwner.current
 		)
 			return;
-		const clock = clockOf(videoElement);
+		const clock = clockOf(videoElement, document);
 		if (clock.muted || clock.pictureInPicture || clock.airPlay) return;
 		count();
 		soundElement.currentTime = videoElement.currentTime;
@@ -230,7 +202,7 @@ export function MomentPlayer({
 		if (!element) return;
 		const onPresentationChange = () => {
 			latest.current.count();
-			setPictureInPicture(clockOf(element).pictureInPicture);
+			setPictureInPicture(clockOf(element, document).pictureInPicture);
 			latest.current.followVisibility();
 		};
 		const events = [
@@ -252,7 +224,7 @@ export function MomentPlayer({
 		mediaSession.metadata = new MediaMetadata({
 			title,
 			artist: sourceName ?? "",
-			artwork: [{ src: posterOf(title), type: "image/jpeg" }],
+			artwork: [{ src: posterUrl(title, start), type: "image/jpeg" }],
 		});
 		const tracks = [
 			["previoustrack", -1],
@@ -269,7 +241,6 @@ export function MomentPlayer({
 				?.play()
 				.catch(() => null);
 		});
-		// A pause the owner asks for while hidden must not hand the sound on.
 		mediaSession.setActionHandler("pause", () => {
 			pausedByOwner.current = !handedOff.current;
 			latest.current.elementHoldingMoment()?.pause();
@@ -290,7 +261,7 @@ export function MomentPlayer({
 			] as const)
 				mediaSession.setActionHandler(action, null);
 		};
-	}, [title, sourceName, asQueue]);
+	}, [title, sourceName, start, asQueue]);
 
 	useLayoutEffect(() => {
 		sound.current?.load();
@@ -346,7 +317,7 @@ export function MomentPlayer({
 	}
 
 	const indexAfter = (offset: number) =>
-		(index + offset + moments.length) % moments.length;
+		queueIndexAfter(index, offset, moments.length);
 	const moveTo = (position: number) => {
 		if (position === index) return;
 		endPlay();
@@ -358,14 +329,14 @@ export function MomentPlayer({
 		setStartedIndex(index);
 		setProblem(undefined);
 		counted.current ??= beginPlay(
-			clockOf(element),
+			clockOf(element, document),
 			withOffset(new Date()),
 			asQueue,
 		);
 	};
 	const onEnded = (element: MomentElement) => {
 		if (counted.current)
-			counted.current = reachEnd(counted.current, clockOf(element));
+			counted.current = reachEnd(counted.current, clockOf(element, document));
 		moveTo(indexAfter(1));
 	};
 
@@ -496,7 +467,7 @@ export function MomentPlayer({
 					{/* biome-ignore lint/a11y/useMediaCaption: no subtitles in v1 (#17) */}
 					<video
 						ref={video}
-						src={fileOf(title)}
+						src={fileUrl(title)}
 						loop={moments.length === 1}
 						playsInline
 						preload="auto"
@@ -536,7 +507,7 @@ export function MomentPlayer({
 					{/* biome-ignore lint/a11y/useMediaCaption: no subtitles in v1 (#17) */}
 					<audio
 						ref={sound}
-						src={fileOf(title)}
+						src={fileUrl(title)}
 						loop={moments.length === 1}
 						preload="auto"
 						onPlaying={(event) => onPlaying(event.currentTarget)}
@@ -592,12 +563,8 @@ export function MomentPlayer({
 											{position + 1}
 										</span>
 										<span className="aspect-video w-16 shrink-0 overflow-hidden rounded-sm bg-black">
-											<img
-												src={posterOf(moment.title)}
-												alt=""
-												onError={(event) => {
-													event.currentTarget.hidden = true;
-												}}
+											<Poster
+												src={posterUrl(moment.title, moment.start)}
 												className="size-full object-contain"
 											/>
 										</span>

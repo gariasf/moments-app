@@ -119,7 +119,7 @@ func countedPlays(home *os.Root) ([]countedPlay, error) {
 		if report.WatchedSeconds+report.ListenedSeconds < countedFromSeconds && report.Loops < 1 {
 			continue
 		}
-		started, _ := time.Parse(time.RFC3339Nano, report.Started) // checked by readReport
+		started, _ := time.Parse(time.RFC3339Nano, report.Started)
 		plays = append(plays, countedPlay{report, started})
 	}
 	return plays, nil

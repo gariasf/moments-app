@@ -1,4 +1,4 @@
-// The videos POST /api/uploads takes (sources.go).
+// Must match videoExts in sources.go.
 export const videoExtensions =
 	".avi,.m2ts,.m4v,.mkv,.mov,.mp4,.mpeg,.mpg,.mts,.webm,.wmv";
 
@@ -15,7 +15,6 @@ export function dropRefusal(files: { name: string }[], uploadingName?: string) {
 
 const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"];
 
-// formatSize writes bytes in decimal units, as Finder does: 4.2 GB.
 export function formatSize(bytes: number) {
 	const unitIndex = Math.min(
 		units.length - 1,
@@ -28,6 +27,13 @@ export function formatSize(bytes: number) {
 		maximumFractionDigits: 1,
 	}).format(bytes / 1000 ** unitIndex);
 }
+
+export type Uploading = {
+	name: string;
+	loadedBytes: number;
+	totalBytes: number;
+	elapsedMs: number;
+};
 
 export function uploadProgress({
 	loadedBytes,

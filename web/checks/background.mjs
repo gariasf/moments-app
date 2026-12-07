@@ -1,4 +1,3 @@
-// usage: node web/checks/background.mjs <the URL umbrel/host-run.sh start prints>
 import { execFileSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { onUmbrel, runPage } from "./harness.mjs";
@@ -24,8 +23,8 @@ if (!url) {
 const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
 	encoding: "utf8",
 }).trim();
-const api = async (path, init) => {
-	const response = await fetch(new URL(`api/${path}`, url), init);
+const api = async (path, request) => {
+	const response = await fetch(new URL(`api/${path}`, url), request);
 	if (!response.ok)
 		throw new Error(`${response.status} ${(await response.text()).trim()}`);
 	return response.status === 204 ? undefined : response.json();
@@ -137,8 +136,8 @@ for (const engine of engines) {
 			`a Picture-in-Picture button ${results.pictureInPictureButton ? "shown" : "missing"} where the browser ${results.pictureInPictureOffered ? "offers" : "doesn't offer"} it`,
 		results.sessionTitle !== title &&
 			`the media session's title is ${results.sessionTitle}, want ${title}`,
-		!results.sessionArtwork?.endsWith(
-			`/api/moments/${encodeURIComponent(title)}/poster`,
+		!results.sessionArtwork?.includes(
+			`/api/moments/${encodeURIComponent(title)}/poster?start=`,
 		) && `the media session's artwork is ${results.sessionArtwork}`,
 	].filter(Boolean);
 	problems.push(...found.map((problem) => `${engine}: ${problem}`));

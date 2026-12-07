@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"maps"
 	"net/http"
@@ -16,28 +17,33 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func TestALinkGoesLiveForAMomentThatFits(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	file := momentToShare(t, home, "Rain on the window", "-ac", "2")
 	uploading, release := make(chan struct{}), make(chan struct{})
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") {
 			close(uploading)
 			<-release
 		}
-	}
+	})
 	server := serve(t, home)
 
 	status, made := postLink(t, server, "Rain on the window", `{"name":"Mum","expiry":"7d"}`)
 	if status != http.StatusAccepted || made.State != "preparing" || made.Name != "Mum" {
 		t.Fatalf("POST a link: %d %+v, want %d and a link named Mum preparing", status, made, http.StatusAccepted)
 	}
-	<-uploading
+	select {
+	case <-uploading:
+	case <-time.After(time.Minute):
+		t.Fatalf("after the link was made the bucket holds %q, never a share copy going up", fake.keys())
+	}
 	if listed := linksOf(t, server, "Rain on the window"); len(listed) != 1 || listed[0].State != "uploading" {
 		t.Errorf("while the share copy goes up, the links are %+v, want one uploading", listed)
 	}
@@ -107,7 +113,7 @@ func TestALinkGoesLiveForAMomentThatFits(t *testing.T) {
 	if kept := string(readFile(t, filepath.Join(home, "Moments/.moments/share-links.json"))); !strings.Contains(kept, token) || !strings.Contains(kept, "2026-01-02T03:04:05") {
 		t.Errorf("the share-links file holds %s, want the link under the Moment's identity", kept)
 	}
-	if left := names(t, filepath.Join(home, "../data")); slices.ContainsFunc(left, func(name string) bool { return strings.HasPrefix(name, ".sharing-") }) {
+	if left := names(t, appData(home)); slices.ContainsFunc(left, func(name string) bool { return strings.HasPrefix(name, ".sharing-") }) {
 		t.Errorf("app data holds %q, want the share copy gone once sent", left)
 	}
 
@@ -130,7 +136,7 @@ func TestRefusesALinkWithoutSharingOrIdentity(t *testing.T) {
 		t.Errorf("POST a link without share.env: %d, want %d", status, http.StatusConflict)
 	}
 
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	server := serve(t, home)
 	if status, _ := postLink(t, server, "Tears of Steel (2012)", `{}`); status != http.StatusConflict {
 		t.Errorf("POST a link for a Moment without an identity: %d, want %d", status, http.StatusConflict)
@@ -143,9 +149,33 @@ func TestRefusesALinkWithoutSharingOrIdentity(t *testing.T) {
 	}
 }
 
+func TestRefusesALinkForAMissingMomentAndALinkOrChangeThatIsntJSON(t *testing.T) {
+	home, _ := newHome(t)
+	newFakeBucket(t, appData(home))
+	momentToShare(t, home, "Rain on the window")
+	server := serve(t, home)
+
+	if got, _ := postLink(t, server, "Rain on the window", `not JSON`); got != http.StatusBadRequest {
+		t.Errorf("POST a link whose body isn't JSON: %d, want %d", got, http.StatusBadRequest)
+	}
+	for _, body := range []string{``, `not JSON`} {
+		if got, _ := patchLink(t, server, "Rain on the window", "none", body); got != http.StatusBadRequest {
+			t.Errorf("PATCH a link with the body %q: %d, want %d", body, got, http.StatusBadRequest)
+		}
+	}
+	for _, body := range []string{`{}`, `not JSON`} {
+		if got, _ := postLink(t, server, "Missing", body); got != http.StatusNotFound {
+			t.Errorf("POST a link for a missing Moment with the body %s: %d, want %d", body, got, http.StatusNotFound)
+		}
+	}
+	if got, _ := ask(t, server, http.MethodGet, "/api/moments/Missing/links", ""); got != http.StatusNotFound {
+		t.Errorf("GET the links of a missing Moment: %d, want %d", got, http.StatusNotFound)
+	}
+}
+
 func TestALinkThatCantBeRecordedIsNotMade(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	if failure := os.WriteFile(filepath.Join(home, "Moments/.moments"), nil, 0o644); failure != nil {
@@ -158,15 +188,20 @@ func TestALinkThatCantBeRecordedIsNotMade(t *testing.T) {
 	if listed := linksOf(t, server, "Rain on the window"); len(listed) != 0 {
 		t.Errorf("the links are %+v, want none", listed)
 	}
-	time.Sleep(200 * time.Millisecond)
-	if keys := fake.keys(); len(keys) != 0 {
-		t.Errorf("the bucket holds %q, want nothing", keys)
+	if failure := os.Remove(filepath.Join(home, "Moments/.moments")); failure != nil {
+		t.Fatal(failure)
+	}
+	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
+	mum := waitForLive(t, server, "Rain on the window", 1)[0]
+	shareCopy := copyOf(t, fake, mum.Token)
+	if keys, want := fake.keys(), []string{"copies/" + shareCopy + ".jpg", "copies/" + shareCopy + ".mp4", "links/" + mum.Token}; !slices.Equal(keys, want) {
+		t.Errorf("after the link that couldn't be recorded and one that could, the bucket holds %q, want only the second's, %q", keys, want)
 	}
 }
 
 func TestSetsAsideAnUnreadableShareLinksFile(t *testing.T) {
 	home, _ := newHome(t)
-	newFakeBucket(t, filepath.Join(home, "../data"))
+	newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	file := filepath.Join(home, "Moments/.moments/share-links.json")
 	if failure := os.MkdirAll(filepath.Dir(file), 0o755); failure != nil {
@@ -187,9 +222,59 @@ func TestSetsAsideAnUnreadableShareLinksFile(t *testing.T) {
 	waitForLive(t, server, "Rain on the window", 1)
 }
 
+func TestLinksInTheShareLinksFileAreListedAndRevokedAfterAStart(t *testing.T) {
+	home, _ := newHome(t)
+	fake := newFakeBucket(t, appData(home))
+	info, statError := os.Stat(momentToShare(t, home, "Rain on the window", "-ac", "2"))
+	if statError != nil {
+		t.Fatal(statError)
+	}
+	for _, key := range []string{"copies/currentcopy.mp4", "copies/currentcopy.jpg", "copies/replacedcopy.mp4", "copies/replacedcopy.jpg"} {
+		fake.store(key, nil)
+	}
+	fake.store("counts/dadstoken", readFile(t, "worker/examples/counts.json"))
+	mumsCounts := `{"plays":4,"watchedSeconds":600.5,"listenedSeconds":180,"loops":9,"lastPlay":"2026-11-25T08:00:00Z"}`
+	inode := info.Sys().(*syscall.Stat_t).Ino
+	kept := fmt.Sprintf(`{"2026-01-02T03:04:05.000000Z":{"copy":"currentcopy","sending":"unsentcopy","removing":"replacedcopy",`+
+		`"madeFrom":{"sizeBytes":%d,"modified":%q},"failure":"Error parsing global options: Invalid argument","madeOnInode":%d,"links":[`+
+		`{"token":"mumstoken","name":"Mum","made":"2026-11-01T10:00:00Z","expires":"2099-01-01T00:00:00Z","state":"live","counts":%s},`+
+		`{"token":"dadstoken","name":"Dad","made":"2026-11-02T10:00:00Z","expires":null,"state":"revoked","ended":"2026-11-03T10:00:00Z","uncounted":true},`+
+		`{"token":"failedtoken","made":"2026-11-04T10:00:00Z","expires":null,"state":"failed","error":"it has no video"}]}}`,
+		info.Size(), info.ModTime().UTC().Format(time.RFC3339Nano), inode, mumsCounts)
+	file := filepath.Join(home, "Moments/.moments/share-links.json")
+	if failure := os.MkdirAll(filepath.Dir(file), 0o755); failure != nil {
+		t.Fatal(failure)
+	}
+	if failure := os.WriteFile(file, []byte(kept), 0o644); failure != nil {
+		t.Fatal(failure)
+	}
+	server := serve(t, home)
+
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return len(listed) == 3 && listed[1].Counts != nil })
+	listed := strings.TrimSpace(get(t, server.URL+"/api/moments/"+url.PathEscape("Rain on the window")+"/links", "application/json"))
+	if want := `[{"token":"failedtoken","made":"2026-11-04T10:00:00Z","expires":null,"state":"failed","error":"it has no video"},` +
+		`{"token":"dadstoken","name":"Dad","made":"2026-11-02T10:00:00Z","expires":null,"state":"revoked","ended":"2026-11-03T10:00:00Z",` +
+		`"counts":{"plays":3,"watchedSeconds":540,"listenedSeconds":180,"loops":7,"lastPlay":"2026-11-24T21:14:03Z"}},` +
+		`{"token":"mumstoken","name":"Mum","made":"2026-11-01T10:00:00Z","expires":"2099-01-01T00:00:00Z","state":"stale",` +
+		`"error":"Error parsing global options: Invalid argument","address":"https://shared.example.com/mumstoken","counts":` + mumsCounts + `}]`; listed != want {
+		t.Errorf("the links are\n%s\nwant\n%s", listed, want)
+	}
+	var rewritten map[string]keptSharedMoment
+	readJSON(t, readFile(t, file), &rewritten)
+	if shared := rewritten["2026-01-02T03:04:05.000000Z"]; shared.Sending != "unsentcopy" || shared.MadeOnInode != inode ||
+		shared.MadeFrom == nil || shared.MadeFrom.SizeBytes != info.Size() || !shared.MadeFrom.Modified.Equal(info.ModTime()) {
+		t.Errorf("once started the share-links file holds %+v, want sending, madeFrom and madeOnInode as they were", shared)
+	}
+
+	if status, revoking := askLink(t, server, http.MethodPost, "Rain on the window", "mumstoken/revoke"); status != http.StatusAccepted || revoking.State != "revoking" {
+		t.Fatalf("POST a revoke: %d %+v, want %d and Mum's link revoking", status, revoking, http.StatusAccepted)
+	}
+	eventually(t, "the Revoke to remove the share copy and all else from the bucket", fake.emptied)
+}
+
 func TestASurroundMomentsShareCopyHasStereoAndItsVideoCopied(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	file := momentToShare(t, home, "Rain on the window", "-ac", "6", "-ar", "44100")
 	server := serve(t, home)
 
@@ -210,7 +295,7 @@ func TestASurroundMomentsShareCopyHasStereoAndItsVideoCopied(t *testing.T) {
 
 func TestAMomentWithoutSoundGetsASilentShareCopy(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	file := filepath.Join(home, "Moments", "Quiet.mp4")
 	ffmpeg(t, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-t", "2", "-c:v", "libx264", "-movflags", "+use_metadata_tags",
 		"-metadata", "creation_time=2026-01-02T03:04:05.000000Z", "-metadata", "moments.source_name=Clip", "-metadata", "moments.source_path=Videos/Clip.mkv", file)
@@ -226,12 +311,13 @@ func TestAMomentWithoutSoundGetsASilentShareCopy(t *testing.T) {
 
 func TestAShareCopyNeedingTheGPUFailsWithoutOneAndCanBeRetriedOrDismissed(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2", "-pix_fmt", "yuv444p")
 	server := serve(t, home)
 
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
-	failed := waitForFailedLink(t, server, "Rain on the window")
+	oneFailed := func(listed []shownLink) bool { return len(listed) == 1 && listed[0].State == "failed" }
+	failed := waitForLinks(t, server, "Rain on the window", oneFailed)[0]
 	if want := "Error parsing global options: Invalid argument"; failed.Error != want || failed.Address != "" {
 		t.Errorf("the failed link is %+v, want FFmpeg's error on finding no GPU, %q, and no address", failed, want)
 	}
@@ -239,7 +325,7 @@ func TestAShareCopyNeedingTheGPUFailsWithoutOneAndCanBeRetriedOrDismissed(t *tes
 	if status, retried := askLink(t, server, http.MethodPost, "Rain on the window", failed.Token+"/retry"); status != http.StatusAccepted || retried.State != "preparing" || retried.Name != "Mum" {
 		t.Fatalf("POST a retry: %d %+v, want %d and Mum's link preparing", status, retried, http.StatusAccepted)
 	}
-	failed = waitForFailedLink(t, server, "Rain on the window")
+	failed = waitForLinks(t, server, "Rain on the window", oneFailed)[0]
 
 	if status, _ := askLink(t, server, http.MethodDelete, "Rain on the window", failed.Token); status != http.StatusNoContent {
 		t.Fatalf("DELETE the failed link: %d, want %d", status, http.StatusNoContent)
@@ -255,23 +341,94 @@ func TestAShareCopyNeedingTheGPUFailsWithoutOneAndCanBeRetriedOrDismissed(t *tes
 	}
 }
 
+func TestAShareCopyCopiesOnlyVideoThatFits(t *testing.T) {
+	for name, row := range map[string]struct {
+		stream probedStream
+		want   bool
+	}{
+		"H.264 High, 1080p, 30 frames a second, 20 Mb/s": {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, true},
+		"HEVC":                        {probedStream{Codec: "hevc", Profile: "Main", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"H.264 High 4:4:4 Predictive": {probedStream{Codec: "h264", Profile: "High 4:4:4 Predictive", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"H.264 High 10 profile with 8-bit pixels":  {probedStream{Codec: "h264", Profile: "High 10", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, true},
+		"H.264 High 10 profile with 10-bit pixels": {probedStream{Codec: "h264", Profile: "High 10", PixelFormat: "yuv420p10le", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"HLG":                       {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "arib-std-b67", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"2560 wide":                 {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "bt709", Width: 2560, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"1920 tall":                 {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1080, Height: 1920, AvgFrameRate: "30/1", BitRate: 20_000_000}, false},
+		"60 frames a second":        {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "60/1", BitRate: 20_000_000}, false},
+		"one bit a second too many": {probedStream{Codec: "h264", Profile: "High", PixelFormat: "yuv420p", Transfer: "bt709", Width: 1920, Height: 1080, AvgFrameRate: "30/1", BitRate: 20_000_001}, false},
+	} {
+		if got := videoFits(row.stream); got != row.want {
+			t.Errorf("%s: fits a Share copy as it is: %v, want %v", name, got, row.want)
+		}
+	}
+}
+
+func TestAShareCopyCopiesOnlyAudioThatFits(t *testing.T) {
+	for name, row := range map[string]struct {
+		stream probedStream
+		want   bool
+	}{
+		"AAC LC, stereo, 48 kHz": {probedStream{Codec: "aac", Profile: "LC", Channels: 2, SampleRate: 48000}, true},
+		"Opus":                   {probedStream{Codec: "opus", Channels: 2, SampleRate: 48000}, false},
+		"HE-AAC":                 {probedStream{Codec: "aac", Profile: "HE-AAC", Channels: 2, SampleRate: 48000}, false},
+		"5.1":                    {probedStream{Codec: "aac", Profile: "LC", Channels: 6, SampleRate: 48000}, false},
+		"44.1 kHz":               {probedStream{Codec: "aac", Profile: "LC", Channels: 2, SampleRate: 44100}, false},
+	} {
+		if got := audioFits(row.stream); got != row.want {
+			t.Errorf("%s: fits a Share copy as it is: %v, want %v", name, got, row.want)
+		}
+	}
+}
+
+func TestTheFiltersOfAShareCopyBringItTo1080pAt30FramesASecondInSDR(t *testing.T) {
+	for name, row := range map[string]struct {
+		stream probedStream
+		want   string
+	}{
+		"1080p at 24 frames a second": {probedStream{Width: 1920, Height: 1080, AvgFrameRate: "24000/1001", Transfer: "bt709"},
+			"format=nv12|vaapi,hwupload,scale_vaapi=w=1920:h=1080:mode=default:format=nv12"},
+		"3840x1600, scaled by its width": {probedStream{Width: 3840, Height: 1600, AvgFrameRate: "24/1", Transfer: "bt709"},
+			"format=nv12|vaapi,hwupload,scale_vaapi=w=1920:h=800:mode=default:format=nv12"},
+		"2160x3840, scaled by its height to 607.5 wide": {probedStream{Width: 2160, Height: 3840, AvgFrameRate: "30/1", Transfer: "bt709"},
+			"format=nv12|vaapi,hwupload,scale_vaapi=w=606:h=1080:mode=default:format=nv12"},
+		"1279x719": {probedStream{Width: 1279, Height: 719, AvgFrameRate: "25/1", Transfer: "bt709"},
+			"format=nv12|vaapi,hwupload,scale_vaapi=w=1278:h=718:mode=default:format=nv12"},
+		"60 frames a second": {probedStream{Width: 1920, Height: 1080, AvgFrameRate: "60/1", Transfer: "bt709"},
+			"fps=30,format=nv12|vaapi,hwupload,scale_vaapi=w=1920:h=1080:mode=default:format=nv12"},
+		"120 frames a second, halved twice": {probedStream{Width: 1280, Height: 720, AvgFrameRate: "120/1", Transfer: "bt709"},
+			"fps=30,format=nv12|vaapi,hwupload,scale_vaapi=w=1280:h=720:mode=default:format=nv12"},
+		"HDR10 4K": {probedStream{Width: 3840, Height: 2160, AvgFrameRate: "24000/1001", Transfer: "smpte2084"},
+			"format=p010le|vaapi,hwupload,scale_vaapi=w=1920:h=1080:mode=default:format=p010,hwdownload,format=p010le," +
+				"setparams=color_primaries=bt2020:colorspace=bt2020nc:color_trc=smpte2084,zscale=t=linear:npl=100,format=gbrpf32le," +
+				"zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,format=nv12,hwupload"},
+		"HLG at 50 frames a second": {probedStream{Width: 1920, Height: 1080, AvgFrameRate: "50/1", Transfer: "arib-std-b67"},
+			"fps=25,format=p010le|vaapi,hwupload,scale_vaapi=w=1920:h=1080:mode=default:format=p010,hwdownload,format=p010le," +
+				"setparams=color_primaries=bt2020:colorspace=bt2020nc:color_trc=arib-std-b67,zscale=t=linear:npl=100,format=gbrpf32le," +
+				"zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,format=nv12,hwupload"},
+	} {
+		if got := shareVideoFilters(row.stream); got != row.want {
+			t.Errorf("%s: a Share copy's filters are %q, want %q", name, got, row.want)
+		}
+	}
+}
+
 func TestALinkWaitingAtAStopGoesLiveAtStart(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".jpg") {
 			fake.refusing.Store(true)
 		}
-	}
+	})
 	stopped := serve(t, home)
 	postLink(t, stopped, "Rain on the window", `{"name":"Mum"}`)
-	waitForLinks(t, stopped, "Rain on the window", func(listed []listedLink) bool { return listed[0].State == "waiting" })
+	waitForLinks(t, stopped, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "waiting" })
 	stopped.Close()
 	fake.moveServer(t)
 	unsent := fake.keys()
 
-	fake.beforePut = nil
+	fake.before("PUT", nil)
 	fake.refusing.Store(false)
 	if listed := waitForLive(t, serve(t, home), "Rain on the window", 1); listed[0].Name != "Mum" {
 		t.Errorf("the links are %+v, want Mum's live", listed)
@@ -283,18 +440,18 @@ func TestALinkWaitingAtAStopGoesLiveAtStart(t *testing.T) {
 
 func TestAShareCopyNotSentIsMadeAgainOnlyAfterAWait(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	var sends atomic.Int32
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") && sends.Add(1) == 1 {
 			fake.refusing.Store(true)
 			time.AfterFunc(100*time.Millisecond, func() { fake.refusing.Store(false) })
 		}
-	}
+	})
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{}`)
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return listed[0].State == "waiting" })
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "waiting" })
 
 	time.Sleep(3 * time.Second)
 	if listed := linksOf(t, server, "Rain on the window"); sends.Load() != 1 || listed[0].State != "waiting" {
@@ -304,7 +461,7 @@ func TestAShareCopyNotSentIsMadeAgainOnlyAfterAWait(t *testing.T) {
 
 func TestARevokeIsFinalAndTheLastOneRemovesTheShareCopy(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -315,7 +472,7 @@ func TestARevokeIsFinalAndTheLastOneRemovesTheShareCopy(t *testing.T) {
 	fake.store("counts/"+mum.Token, readFile(t, "worker/examples/counts.json"))
 	removing, release := make(chan struct{}), make(chan struct{})
 	removingCounts, releaseCounts := make(chan struct{}), make(chan struct{})
-	fake.beforeDelete = func(key string) {
+	fake.before("DELETE", func(key string) {
 		switch key {
 		case "links/" + mum.Token:
 			close(removing)
@@ -324,23 +481,31 @@ func TestARevokeIsFinalAndTheLastOneRemovesTheShareCopy(t *testing.T) {
 			close(removingCounts)
 			<-releaseCounts
 		}
-	}
+	})
 
 	if status, revoking := askLink(t, server, http.MethodPost, "Rain on the window", mum.Token+"/revoke"); status != http.StatusAccepted || revoking.State != "revoking" || revoking.Address != "" {
 		t.Fatalf("POST a revoke: %d %+v, want %d and Mum's link revoking, with no address", status, revoking, http.StatusAccepted)
 	}
-	<-removing
+	select {
+	case <-removing:
+	case <-time.After(time.Minute):
+		t.Fatalf("after the revoke the bucket holds %q, never asked to remove Mum's record", fake.keys())
+	}
 	if listed := linksOf(t, server, "Rain on the window"); listed[1].State != "revoking" || fake.object("links/"+mum.Token).body == nil {
 		t.Errorf("while its record is still in the bucket, the links are %+v, want Mum's revoking", listed)
 	}
 	close(release)
-	<-removingCounts
+	select {
+	case <-removingCounts:
+	case <-time.After(time.Minute):
+		t.Fatalf("after Mum's record went the bucket holds %q, never asked to remove her counts", fake.keys())
+	}
 	if listed := linksOf(t, server, "Rain on the window"); listed[1].State != "revoked" {
 		t.Errorf("once its record is gone, the links are %+v, want Mum's revoked", listed)
 	}
 	close(releaseCounts)
-	revoked := waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return len(listed) == 2 && listed[1].Counts != nil })[1]
-	fake.beforeDelete = nil
+	revoked := waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return len(listed) == 2 && listed[1].Counts != nil })[1]
+	fake.before("DELETE", nil)
 
 	if revoked.Ended == nil || time.Since(*revoked.Ended) > time.Minute || revoked.Address != "" || revoked.Name != "Mum" {
 		t.Errorf("the revoked link is %+v, want Mum's, ended now, with no address", revoked)
@@ -368,20 +533,16 @@ func TestARevokeIsFinalAndTheLastOneRemovesTheShareCopy(t *testing.T) {
 	}
 
 	askLink(t, server, http.MethodPost, "Rain on the window", dad.Token+"/revoke")
-	listed = waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return len(listed) == 2 && listed[0].State == "revoked" })
+	listed = waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return len(listed) == 2 && listed[0].State == "revoked" })
 	if listed[0].Counts != nil || listed[1].State != "revoked" {
 		t.Errorf("the links are %+v, want both revoked, Dad's never played", listed)
 	}
-	for deadline := time.Now().Add(time.Minute); len(fake.keys()) != 0; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("with no live link the bucket holds %q, want nothing", fake.keys())
-		}
-	}
+	eventually(t, "the bucket to empty with no live link", fake.emptied)
 }
 
 func TestTheLibraryListsEachMomentsLinksThatHaventEnded(t *testing.T) {
 	home, _ := newHome(t)
-	newFakeBucket(t, filepath.Join(home, "../data"))
+	newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	momentToShare(t, home, "Snow", "-ac", "2", "-metadata", "creation_time=2026-02-03T04:05:06.000000Z")
 	server := serve(t, home)
@@ -389,12 +550,9 @@ func TestTheLibraryListsEachMomentsLinksThatHaventEnded(t *testing.T) {
 	postLink(t, server, "Rain on the window", `{"name":"Dad"}`)
 	dad := waitForLive(t, server, "Rain on the window", 2)[0]
 	askLink(t, server, http.MethodPost, "Rain on the window", dad.Token+"/revoke")
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return listed[0].State == "revoked" })
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "revoked" })
 
-	var library []struct {
-		Title string
-		Links []listedLink
-	}
+	var library []libraryMoment
 	readJSON(t, []byte(get(t, server.URL+"/api/moments", "application/json")), &library)
 	for _, listed := range library {
 		switch listed.Title {
@@ -412,7 +570,7 @@ func TestTheLibraryListsEachMomentsLinksThatHaventEnded(t *testing.T) {
 
 func TestALinksNameAndExpiryChangeUntilItEnds(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum","expiry":"7d"}`)
@@ -435,7 +593,7 @@ func TestALinksNameAndExpiryChangeUntilItEnds(t *testing.T) {
 	}
 
 	askLink(t, server, http.MethodPost, "Rain on the window", live.Token+"/revoke")
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return listed[0].State == "revoked" })
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "revoked" })
 	for _, change := range []string{`{"name":"Dad"}`, `{"expiry":"7d"}`} {
 		if status, _ := patchLink(t, server, "Rain on the window", live.Token, change); status != http.StatusConflict {
 			t.Errorf("PATCH %s on a revoked link: %d, want %d", change, status, http.StatusConflict)
@@ -448,7 +606,7 @@ func TestALinksNameAndExpiryChangeUntilItEnds(t *testing.T) {
 
 func TestALinkThatExpiredWhileStoppedIsClearedAtStart(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	stopped := serve(t, home)
 	postLink(t, stopped, "Rain on the window", `{"name":"Mum"}`)
@@ -485,7 +643,7 @@ func TestALinkThatExpiredWhileStoppedIsClearedAtStart(t *testing.T) {
 	fake.moveServer(t)
 
 	fake.refusing.Store(false)
-	listed = waitForLinks(t, serve(t, home), "Rain on the window", func(listed []listedLink) bool { return len(fake.keys()) == 0 })
+	listed = waitForLinks(t, serve(t, home), "Rain on the window", func(listed []shownLink) bool { return len(fake.keys()) == 0 })
 	if listed[0].State != "expired" || !listed[0].Ended.Equal(expired) || listed[0].Counts == nil || listed[0].Counts.Plays != 3 {
 		t.Errorf("once the bucket is empty the links are %+v, want Mum's expired %v with the example's counts", listed, expired)
 	}
@@ -493,7 +651,7 @@ func TestALinkThatExpiredWhileStoppedIsClearedAtStart(t *testing.T) {
 
 func TestSharingGoesThroughOnceTheBucketAnswersAgain(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	stopped := serve(t, home)
 	postLink(t, stopped, "Rain on the window", `{"name":"Mum"}`)
@@ -504,7 +662,7 @@ func TestSharingGoesThroughOnceTheBucketAnswersAgain(t *testing.T) {
 	if status, revoking := askLink(t, stopped, http.MethodPost, "Rain on the window", mum.Token+"/revoke"); status != http.StatusAccepted || revoking.State != "revoking" {
 		t.Fatalf("POST a revoke with the bucket refusing: %d %+v, want %d and Mum's link revoking", status, revoking, http.StatusAccepted)
 	}
-	waiting := func(listed []listedLink) bool {
+	waiting := func(listed []shownLink) bool {
 		return len(listed) == 2 && listed[0].State == "waiting" && listed[0].Address == "" && listed[1].State == "revoking"
 	}
 	waitForLinks(t, stopped, "Rain on the window", waiting)
@@ -517,7 +675,7 @@ func TestSharingGoesThroughOnceTheBucketAnswersAgain(t *testing.T) {
 		t.Errorf("with the bucket refusing it holds %q, want Mum's record still there", fake.keys())
 	}
 	fake.refusing.Store(false)
-	listed := waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool {
+	listed := waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool {
 		return len(listed) == 2 && listed[0].State == "live" && listed[1].State == "revoked"
 	})
 	if keys := fake.keys(); len(keys) != 3 || !slices.Contains(keys, "links/"+listed[0].Token) || slices.Contains(keys, "links/"+mum.Token) {
@@ -530,7 +688,7 @@ func TestAnEmptiedBucketIsFilledAgainOnTheHourlyPass(t *testing.T) {
 	checkInterval = 100 * time.Millisecond
 	t.Cleanup(func() { checkInterval = hourly })
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -548,32 +706,31 @@ func TestAnEmptiedBucketIsFilledAgainOnTheHourlyPass(t *testing.T) {
 		}
 	}
 	askLink(t, server, http.MethodPost, "Rain on the window", dad.Token+"/revoke")
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool {
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool {
 		return listed[0].State == "revoked" && leftBehind.Load() && fake.object("counts/"+dad.Token).body == nil
 	})
 
 	fake.store("counts/"+mum.Token, example)
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return listed[1].Counts != nil })
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[1].Counts != nil })
 	copies := slices.DeleteFunc(fake.keys(), func(key string) bool { return !strings.HasPrefix(key, "copies/") })
-	fake.empty()
-	var keys []string
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
-		keys = fake.keys()
-		if len(keys) == 4 {
-			break
+	var emptying sync.Once
+	fake.before("HEAD", func(key string) {
+		if key == "links/"+mum.Token {
+			emptying.Do(fake.empty)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the emptied bucket holds %q, never a share copy, its poster, and Mum's record and counts", keys)
-		}
-	}
+	})
+	keys := eventually(t, "the emptied bucket to hold a new share copy, its poster, and Mum's record and counts", func() ([]string, bool) {
+		held := fake.keys()
+		return held, len(held) == 4 && !slices.Contains(copies, held[0])
+	})
 	copyName := strings.TrimSuffix(strings.TrimPrefix(keys[0], "copies/"), ".jpg")
-	if want := []string{"copies/" + copyName + ".jpg", "copies/" + copyName + ".mp4", "counts/" + mum.Token, "links/" + mum.Token}; !slices.Equal(keys, want) || slices.Contains(copies, keys[0]) {
+	if want := []string{"copies/" + copyName + ".jpg", "copies/" + copyName + ".mp4", "counts/" + mum.Token, "links/" + mum.Token}; !slices.Equal(keys, want) {
 		t.Errorf("the bucket holds %q, want %q, the share copy made again under a new name", keys, want)
 	}
 	waitForRecord(t, fake, mum.Token, func(record map[string]any) bool {
 		return record["copy"] == copyName && record["title"] == "Rain on the window"
 	})
-	var restored, kept viewerCounts
+	var restored, kept linkCounts
 	readJSON(t, fake.object("counts/"+mum.Token).body, &restored)
 	readJSON(t, example, &kept)
 	if countsJSON(&restored) != countsJSON(&kept) {
@@ -583,7 +740,7 @@ func TestAnEmptiedBucketIsFilledAgainOnTheHourlyPass(t *testing.T) {
 
 func TestCountsInTheBucketShowOnTheLinkAndOutliveTheMoment(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -611,19 +768,13 @@ func TestCountsInTheBucketShowOnTheLinkAndOutliveTheMoment(t *testing.T) {
 	final := `{"plays":5,"watchedSeconds":660,"listenedSeconds":200,"loops":10,"lastPlay":"2026-11-25T09:30:00Z"}`
 	fake.store("counts/"+mum.Token, []byte(final))
 	askLink(t, server, http.MethodPost, "Rain on the window", mum.Token+"/revoke")
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool {
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool {
 		return listed[0].State == "revoked" && countsJSON(listed[0].Counts) == final
 	})
-	request, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/moments/"+url.PathEscape("Rain on the window"), nil)
-	response, failure := http.DefaultClient.Do(request)
-	if failure != nil {
-		t.Fatal(failure)
+	if statusCode, answer := askDelete(t, server, "Rain on the window"); statusCode != http.StatusNoContent {
+		t.Fatalf("DELETE the Moment: %d %s", statusCode, answer)
 	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("DELETE the Moment: %s", response.Status)
-	}
-	var kept map[string]sharedMoment
+	var kept map[string]keptSharedMoment
 	readJSON(t, readFile(t, filepath.Join(home, "Moments/.moments/share-links.json")), &kept)
 	if len(kept) != 1 {
 		t.Fatalf("once the Moment is deleted the share links file holds %+v, want Mum's ended link", kept)
@@ -637,7 +788,7 @@ func TestCountsInTheBucketShowOnTheLinkAndOutliveTheMoment(t *testing.T) {
 
 func TestARenameReachesTheLiveLinksRecords(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -655,7 +806,7 @@ func TestARenameReachesTheLiveLinksRecords(t *testing.T) {
 
 func TestDeletingASharedMomentEndsItsLinksAtCloudflareFirst(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	file := momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -671,10 +822,10 @@ func TestDeletingASharedMomentEndsItsLinksAtCloudflareFirst(t *testing.T) {
 		t.Errorf("after a refused delete the Moment's file is %v, want it still there", statError)
 	}
 	fake.refusing.Store(false)
-	waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return listed[0].State == "revoked" })
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "revoked" })
 
 	postLink(t, server, "Rain on the window", `{"name":"Dad"}`)
-	dad := waitForLinks(t, server, "Rain on the window", func(listed []listedLink) bool { return len(listed) == 2 && listed[0].State == "live" })[0]
+	dad := waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return len(listed) == 2 && listed[0].State == "live" })[0]
 	fake.refusing.Store(true)
 	if status, _ := askDelete(t, server, "Rain on the window"); status != http.StatusServiceUnavailable {
 		t.Errorf("DELETE a Moment with a live link, with the bucket refusing: %d, want %d", status, http.StatusServiceUnavailable)
@@ -686,11 +837,11 @@ func TestDeletingASharedMomentEndsItsLinksAtCloudflareFirst(t *testing.T) {
 	fake.store("counts/"+dad.Token, readFile(t, "worker/examples/counts.json"))
 	statErrorAtRemoval := errors.New("Dad's record never removed")
 	var removedOnce sync.Once
-	fake.beforeDelete = func(key string) {
+	fake.before("DELETE", func(key string) {
 		if key == "links/"+dad.Token {
 			removedOnce.Do(func() { _, statErrorAtRemoval = os.Stat(file) })
 		}
-	}
+	})
 	if status, answer := askDelete(t, server, "Rain on the window"); status != http.StatusNoContent {
 		t.Fatalf("DELETE the shared Moment: %d %q, want %d", status, answer, http.StatusNoContent)
 	}
@@ -700,11 +851,7 @@ func TestDeletingASharedMomentEndsItsLinksAtCloudflareFirst(t *testing.T) {
 	if _, statError := os.Stat(file); statError == nil {
 		t.Error("once deleted the Moment's file is still there")
 	}
-	for deadline := time.Now().Add(time.Minute); len(fake.keys()) != 0; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("after the delete the bucket holds %q, want nothing", fake.keys())
-		}
-	}
+	eventually(t, "the bucket to empty after the delete", fake.emptied)
 	links := keptLinks(t, home)
 	if len(links) != 2 || links[1].State != "revoked" || links[1].Ended == nil || countsJSON(links[1].Counts) != `{"plays":3,"watchedSeconds":540,"listenedSeconds":180,"loops":7,"lastPlay":"2026-11-24T21:14:03Z"}` {
 		t.Errorf("after the delete the share-links file holds %+v, want Mum's and Dad's links ended, Dad's with the example's counts", links)
@@ -713,18 +860,22 @@ func TestDeletingASharedMomentEndsItsLinksAtCloudflareFirst(t *testing.T) {
 
 func TestDeletingASharedMomentDropsALinkOnItsWay(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	uploading, release := make(chan struct{}), make(chan struct{})
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") {
 			close(uploading)
 			<-release
 		}
-	}
+	})
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
-	<-uploading
+	select {
+	case <-uploading:
+	case <-time.After(time.Minute):
+		t.Fatalf("after the link was made the bucket holds %q, never a share copy going up", fake.keys())
+	}
 
 	if status, answer := askDelete(t, server, "Rain on the window"); status != http.StatusNoContent {
 		t.Fatalf("DELETE a Moment whose link is on its way: %d %q, want %d", status, answer, http.StatusNoContent)
@@ -750,12 +901,43 @@ func TestDeletingASharedMomentDropsALinkOnItsWay(t *testing.T) {
 	}
 }
 
+func TestAShareCopyLeftUnsentIsRemovedOnceItsMomentIsDeleted(t *testing.T) {
+	home, _ := newHome(t)
+	fake := newFakeBucket(t, appData(home))
+	momentToShare(t, home, "Rain on the window", "-ac", "2")
+	fake.before("PUT", func(key string) {
+		if strings.HasSuffix(key, ".jpg") {
+			fake.refusing.Store(true)
+		}
+	})
+	server := serve(t, home)
+	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
+	waitForLinks(t, server, "Rain on the window", func(listed []shownLink) bool { return listed[0].State == "waiting" })
+	if keys := fake.keys(); len(keys) != 1 {
+		t.Fatalf("with the poster refused the bucket holds %q, want the share copy's video alone", keys)
+	}
+
+	fake.refusing.Store(false)
+	if status, answer := askDelete(t, server, "Rain on the window"); status != http.StatusNoContent {
+		t.Fatalf("DELETE the Moment: %d %q, want %d", status, answer, http.StatusNoContent)
+	}
+	eventually(t, "the bucket to empty once the Moment is deleted", fake.emptied)
+}
+
+func TestAProgressReportOnceTheShareCopyIsDoneLeavesItUnqueued(t *testing.T) {
+	sharing := &shares{making: map[string]copyProgress{}}
+	sharing.reportProgress("2026-01-02T03:04:05.000000Z", "uploading")(40)
+	if progress, queued := sharing.making["2026-01-02T03:04:05.000000Z"]; queued {
+		t.Errorf("a report after the share copy was done left %+v in making, want the Moment not queued", progress)
+	}
+}
+
 func TestASharedMomentGoneFromTheFolderHasItsLinksRevoked(t *testing.T) {
 	hourly := checkInterval
 	checkInterval = 100 * time.Millisecond
 	t.Cleanup(func() { checkInterval = hourly })
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	file := momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -765,14 +947,14 @@ func TestASharedMomentGoneFromTheFolderHasItsLinksRevoked(t *testing.T) {
 	if failure := os.Rename(folder, folder+".away"); failure != nil {
 		t.Fatal(failure)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitForPass(t, fake, mum.Token)
 	if fake.object("links/"+mum.Token).body == nil {
 		t.Error("with no Moments folder the link's record is gone, want it kept")
 	}
 	if failure := os.WriteFile(folder, nil, 0o644); failure != nil {
 		t.Fatal(failure)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitForPass(t, fake, mum.Token)
 	if fake.object("links/"+mum.Token).body == nil {
 		t.Error("with a Moments folder that can't be read the link's record is gone, want it kept")
 	}
@@ -786,18 +968,14 @@ func TestASharedMomentGoneFromTheFolderHasItsLinksRevoked(t *testing.T) {
 	if failure := os.Remove(file); failure != nil {
 		t.Fatal(failure)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitForPass(t, fake, mum.Token)
 	if fake.object("links/"+mum.Token).body == nil {
 		t.Error("with a file in the folder that can't be read the link's record is gone, want it kept")
 	}
 	if failure := os.Remove(filepath.Join(folder, "Tears of Steel (2012).mp4")); failure != nil {
 		t.Fatal(failure)
 	}
-	for deadline := time.Now().Add(time.Minute); len(fake.keys()) != 0; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("with the Moment's file gone the bucket holds %q, want nothing", fake.keys())
-		}
-	}
+	eventually(t, "the bucket to empty with the Moment's file gone", fake.emptied)
 	if links := keptLinks(t, home); len(links) != 1 || links[0].State != "revoked" || links[0].Ended == nil {
 		t.Errorf("with the Moment's file gone the share-links file holds %+v, want Mum's link revoked", links)
 	}
@@ -805,7 +983,7 @@ func TestASharedMomentGoneFromTheFolderHasItsLinksRevoked(t *testing.T) {
 
 func TestALinkPlaysTheOldTrimUntilTheNewShareCopyIsUp(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -813,12 +991,12 @@ func TestALinkPlaysTheOldTrimUntilTheNewShareCopyIsUp(t *testing.T) {
 	oldCopy := copyOf(t, fake, mum.Token)
 	var sends atomic.Int32
 	uploading, release := make(chan struct{}), make(chan struct{})
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") && sends.Add(1) == 1 {
 			close(uploading)
 			<-release
 		}
-	}
+	})
 
 	opens := retrimOf(t, server, "Rain on the window")
 	if status, why := postRetrim(t, server, "Rain on the window", map[string]any{"path": opens.Path, "start": 0, "end": 1}); status != http.StatusAccepted {
@@ -836,13 +1014,12 @@ func TestALinkPlaysTheOldTrimUntilTheNewShareCopyIsUp(t *testing.T) {
 
 	waitForRecord(t, fake, mum.Token, func(record map[string]any) bool { return record["copy"] != oldCopy })
 	newCopy := copyOf(t, fake, mum.Token)
-	for deadline := time.Now().Add(time.Minute); len(fake.keys()) != 3; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("after the switch the bucket holds %q, want the old share copy removed", fake.keys())
-		}
-	}
-	if want := []string{"copies/" + newCopy + ".jpg", "copies/" + newCopy + ".mp4", "links/" + mum.Token}; !slices.Equal(fake.keys(), want) {
-		t.Errorf("after the switch the bucket holds %q, want %q", fake.keys(), want)
+	keys := eventually(t, "the old share copy to go from the bucket after the switch", func() ([]string, bool) {
+		held := fake.keys()
+		return held, len(held) == 3
+	})
+	if want := []string{"copies/" + newCopy + ".jpg", "copies/" + newCopy + ".mp4", "links/" + mum.Token}; !slices.Equal(keys, want) {
+		t.Errorf("after the switch the bucket holds %q, want %q", keys, want)
 	}
 	if length := parsed(t, probed(t, sharedCopy(t, fake), "v:0", "format=duration")); length > 1.5 {
 		t.Errorf("the new share copy is %v s long, want the re-trim's 1 s", length)
@@ -854,7 +1031,7 @@ func TestALinkPlaysTheOldTrimUntilTheNewShareCopyIsUp(t *testing.T) {
 
 func TestAShareCopyThatFailsAfterARetrimKeepsTheOldTrimAndCanOnlyBeRetried(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	clip(t, filepath.Join(home, "Videos/Clip.mkv"), "-t", "4", "-c:v", "libx264", "-r", "60", "-c:a", "aac")
 	server := serve(t, home)
@@ -865,7 +1042,7 @@ func TestAShareCopyThatFailsAfterARetrimKeepsTheOldTrimAndCanOnlyBeRetried(t *te
 	if status, why := postRetrim(t, server, "Rain on the window", map[string]any{"path": "Videos/Clip.mkv", "start": 0, "end": 1}); status != http.StatusAccepted {
 		t.Fatalf("POST a re-trim onto video that needs the GPU: %d %s", status, why)
 	}
-	stale := func(listed []listedLink) bool { return listed[0].State == "stale" }
+	stale := func(listed []shownLink) bool { return listed[0].State == "stale" }
 	failed := waitForLinks(t, server, "Rain on the window", stale)[0]
 	if want := "Error parsing global options: Invalid argument"; failed.Error != want || failed.Address != mum.Address {
 		t.Errorf("the link is %+v, want Mum's still at its address, saying %q", failed, want)
@@ -878,11 +1055,11 @@ func TestAShareCopyThatFailsAfterARetrimKeepsTheOldTrimAndCanOnlyBeRetried(t *te
 		t.Errorf("DELETE a link still on the old trim: %d, want %d", status, http.StatusConflict)
 	}
 	var sends atomic.Int32
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") {
 			sends.Add(1)
 		}
-	}
+	})
 	if status, retried := askLink(t, server, http.MethodPost, "Rain on the window", mum.Token+"/retry"); status != http.StatusAccepted || retried.State != "live" || retried.Name != "Mum" {
 		t.Fatalf("POST a retry: %d %+v, want %d and Mum's link live", status, retried, http.StatusAccepted)
 	}
@@ -894,7 +1071,7 @@ func TestAShareCopyThatFailsAfterARetrimKeepsTheOldTrimAndCanOnlyBeRetried(t *te
 
 func TestALinkMadeWhileARetrimIsPendingIsMadeFromTheNewFile(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	postLink(t, server, "Rain on the window", `{"name":"Mum"}`)
@@ -907,7 +1084,7 @@ func TestALinkMadeWhileARetrimIsPendingIsMadeFromTheNewFile(t *testing.T) {
 		t.Fatalf("POST the re-trim: %d %s", status, why)
 	}
 	postLink(t, server, "Rain on the window", `{"name":"Dad"}`)
-	time.Sleep(500 * time.Millisecond)
+	waitForPokedPass(t, server, fake, "Rain on the window", mum)
 	listed := linksOf(t, server, "Rain on the window")
 	if listed[0].State != "preparing" || listed[1].State != "live" || fake.object("links/"+listed[0].Token).body != nil {
 		t.Errorf("with the re-trim pending the links are %+v, want Dad's preparing with no record and Mum's live", listed)
@@ -926,7 +1103,7 @@ func TestALinkMadeWhileARetrimIsPendingIsMadeFromTheNewFile(t *testing.T) {
 
 func TestARetrimWhileAFirstShareCopyIsPreparingDropsIt(t *testing.T) {
 	home, _ := newHome(t)
-	fake := newFakeBucket(t, filepath.Join(home, "../data"))
+	fake := newFakeBucket(t, appData(home))
 	momentToShare(t, home, "Rain on the window", "-ac", "2")
 	server := serve(t, home)
 	release := holdTheLine(t, home, fake, server)
@@ -937,11 +1114,11 @@ func TestARetrimWhileAFirstShareCopyIsPreparingDropsIt(t *testing.T) {
 		t.Fatalf("POST the re-trim: %d %s", status, why)
 	}
 	var sends atomic.Int32
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") {
 			sends.Add(1)
 		}
-	}
+	})
 	release()
 
 	mum := waitForLive(t, server, "Rain on the window", 1)[0]
@@ -959,12 +1136,12 @@ func holdTheLine(t *testing.T, home string, fake *fakeBucket, server *httptest.S
 		"-metadata", "creation_time=2026-03-04T05:06:07.000000Z", "-metadata", "moments.source_name=Other", "-metadata", "moments.source_path=Videos/Other.mkv", filepath.Join(home, "Moments", "Quiet.mp4"))
 	uploading, held := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	fake.beforePut = func(key string) {
+	fake.before("PUT", func(key string) {
 		if strings.HasSuffix(key, ".mp4") {
 			once.Do(func() { close(uploading) })
 			<-held
 		}
-	}
+	})
 	postLink(t, server, "Quiet", `{}`)
 	select {
 	case <-uploading:
@@ -990,18 +1167,64 @@ func copyOf(t *testing.T, fake *fakeBucket, token string) string {
 	return record.Copy
 }
 
-func keptLinks(t *testing.T, home string) []shareLink {
+type shownLink struct {
+	Token   string      `json:"token"`
+	Name    string      `json:"name,omitempty"`
+	Made    time.Time   `json:"made"`
+	Expires *time.Time  `json:"expires"`
+	State   string      `json:"state"`
+	Percent int         `json:"percent,omitempty"`
+	Error   string      `json:"error,omitempty"`
+	Address string      `json:"address,omitempty"`
+	Ended   *time.Time  `json:"ended,omitempty"`
+	Counts  *linkCounts `json:"counts,omitempty"`
+}
+
+type keptLink struct {
+	Token     string      `json:"token"`
+	Name      string      `json:"name,omitempty"`
+	Made      time.Time   `json:"made"`
+	Expires   *time.Time  `json:"expires"`
+	State     string      `json:"state"`
+	Error     string      `json:"error,omitempty"`
+	Ended     *time.Time  `json:"ended,omitempty"`
+	Uncounted bool        `json:"uncounted,omitempty"`
+	Counts    *linkCounts `json:"counts,omitempty"`
+}
+
+type linkCounts struct {
+	Plays           int        `json:"plays"`
+	WatchedSeconds  float64    `json:"watchedSeconds"`
+	ListenedSeconds float64    `json:"listenedSeconds"`
+	Loops           int        `json:"loops"`
+	LastPlay        *time.Time `json:"lastPlay"`
+}
+
+type keptSharedMoment struct {
+	Copy     string `json:"copy,omitempty"`
+	Sending  string `json:"sending,omitempty"`
+	Removing string `json:"removing,omitempty"`
+	MadeFrom *struct {
+		SizeBytes int64     `json:"sizeBytes"`
+		Modified  time.Time `json:"modified"`
+	} `json:"madeFrom,omitempty"`
+	Failure     string     `json:"failure,omitempty"`
+	MadeOnInode uint64     `json:"madeOnInode"`
+	Links       []keptLink `json:"links"`
+}
+
+func keptLinks(t *testing.T, home string) []keptLink {
 	t.Helper()
-	var kept map[string]sharedMoment
+	var kept map[string]keptSharedMoment
 	readJSON(t, readFile(t, filepath.Join(home, "Moments/.moments/share-links.json")), &kept)
-	var links []shareLink
+	var links []keptLink
 	for _, shared := range kept {
 		links = append(links, shared.Links...)
 	}
 	return links
 }
 
-func countsJSON(counts *viewerCounts) string {
+func countsJSON(counts *linkCounts) string {
 	encoded, _ := json.Marshal(counts)
 	return string(encoded)
 }
@@ -1015,101 +1238,89 @@ func momentToShare(t *testing.T, home, title string, audio ...string) string {
 	return file
 }
 
-func postLink(t *testing.T, server *httptest.Server, title, body string) (int, listedLink) {
+func postLink(t *testing.T, server *httptest.Server, title, body string) (int, shownLink) {
 	t.Helper()
-	response, failure := http.Post(server.URL+"/api/moments/"+url.PathEscape(title)+"/links", "application/json", strings.NewReader(body))
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	defer response.Body.Close()
-	var made listedLink
-	json.NewDecoder(response.Body).Decode(&made)
-	return response.StatusCode, made
+	statusCode, answer := ask(t, server, http.MethodPost, "/api/moments/"+url.PathEscape(title)+"/links", body)
+	var made shownLink
+	readAnswer(t, statusCode, answer, &made)
+	return statusCode, made
 }
 
-func linksOf(t *testing.T, server *httptest.Server, title string) []listedLink {
+func linksOf(t *testing.T, server *httptest.Server, title string) []shownLink {
 	t.Helper()
-	var listed []listedLink
+	var listed []shownLink
 	readJSON(t, []byte(get(t, server.URL+"/api/moments/"+url.PathEscape(title)+"/links", "application/json")), &listed)
 	return listed
 }
 
-func waitForLive(t *testing.T, server *httptest.Server, title string, count int) []listedLink {
+func waitForLive(t *testing.T, server *httptest.Server, title string, count int) []shownLink {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	return eventually(t, fmt.Sprintf("%d links, all live", count), func() ([]shownLink, bool) {
 		listed := linksOf(t, server, title)
-		if len(listed) == count && !slices.ContainsFunc(listed, func(link listedLink) bool { return link.State != "live" }) {
-			return listed
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the links are %+v, want %d live", listed, count)
-		}
-	}
+		return listed, len(listed) == count && !slices.ContainsFunc(listed, func(link shownLink) bool { return link.State != "live" })
+	})
 }
 
-func waitForFailedLink(t *testing.T, server *httptest.Server, title string) listedLink {
+func waitForLinks(t *testing.T, server *httptest.Server, title string, done func([]shownLink) bool) []shownLink {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	return eventually(t, "the links to be what the test waits for", func() ([]shownLink, bool) {
 		listed := linksOf(t, server, title)
-		if len(listed) == 1 && listed[0].State == "failed" {
-			return listed[0]
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the links are %+v, want one failed", listed)
-		}
-	}
+		return listed, done(listed)
+	})
 }
 
-func waitForLinks(t *testing.T, server *httptest.Server, title string, done func([]listedLink) bool) []listedLink {
+// Needs a short checkInterval and liveToken live: each check reads its counts before a pass, so the second read ends a pass begun after this call.
+func waitForPass(t *testing.T, fake *fakeBucket, liveToken string) {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
-		if listed := linksOf(t, server, title); done(listed) {
-			return listed
+	call := "GET counts/" + liveToken
+	after := fake.served(call) + 2
+	eventually(t, "a share pass begun after the change to end", func() (int, bool) {
+		served := fake.served(call)
+		return served, served >= after
+	})
+}
+
+// Each pass puts live's record once, so the third pass after a poke begins once a pass begun after this call has ended.
+func waitForPokedPass(t *testing.T, server *httptest.Server, fake *fakeBucket, title string, live shownLink) {
+	t.Helper()
+	call := "PUT links/" + live.Token
+	for range 3 {
+		after := fake.served(call) + 1
+		if statusCode, _ := patchLink(t, server, title, live.Token, fmt.Sprintf(`{"name":%q}`, live.Name)); statusCode != http.StatusOK {
+			t.Fatalf("PATCH %s's link with its own name: %d", live.Name, statusCode)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the links are %+v, never what the test waits for", linksOf(t, server, title))
-		}
+		eventually(t, "a share pass after the poke", func() (int, bool) {
+			served := fake.served(call)
+			return served, served >= after
+		})
 	}
 }
 
 func waitForRecord(t *testing.T, fake *fakeBucket, token string, done func(map[string]any) bool) {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	eventually(t, "the record to be what the test waits for", func() (string, bool) {
 		var record map[string]any
 		stored := fake.object("links/" + token).body
-		if json.Unmarshal(stored, &record) == nil && done(record) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the record is %s, never what the test waits for", stored)
-		}
-	}
+		return string(stored), json.Unmarshal(stored, &record) == nil && done(record)
+	})
 }
 
-func patchLink(t *testing.T, server *httptest.Server, title, token, body string) (int, listedLink) {
+func patchLink(t *testing.T, server *httptest.Server, title, token, body string) (int, shownLink) {
 	t.Helper()
 	return sendLink(t, server, http.MethodPatch, title, token, body)
 }
 
-func askLink(t *testing.T, server *httptest.Server, method, title, path string) (int, listedLink) {
+func askLink(t *testing.T, server *httptest.Server, method, title, path string) (int, shownLink) {
 	t.Helper()
 	return sendLink(t, server, method, title, path, "")
 }
 
-func sendLink(t *testing.T, server *httptest.Server, method, title, path, body string) (int, listedLink) {
+func sendLink(t *testing.T, server *httptest.Server, method, title, path, body string) (int, shownLink) {
 	t.Helper()
-	request, failure := http.NewRequest(method, server.URL+"/api/moments/"+url.PathEscape(title)+"/links/"+path, strings.NewReader(body))
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	response, failure := http.DefaultClient.Do(request)
-	if failure != nil {
-		t.Fatal(failure)
-	}
-	defer response.Body.Close()
-	var answered listedLink
-	json.NewDecoder(response.Body).Decode(&answered)
-	return response.StatusCode, answered
+	statusCode, answer := ask(t, server, method, "/api/moments/"+url.PathEscape(title)+"/links/"+path, body)
+	var answered shownLink
+	readAnswer(t, statusCode, answer, &answered)
+	return statusCode, answered
 }
 
 func sharedCopy(t *testing.T, fake *fakeBucket) string {
@@ -1127,7 +1338,16 @@ func sharedCopy(t *testing.T, fake *fakeBucket) string {
 
 func readJSON(t *testing.T, encoded []byte, into any) {
 	t.Helper()
-	if failure := json.Unmarshal(encoded, into); failure != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	if failure := decoder.Decode(into); failure != nil {
 		t.Fatalf("%v in %s", failure, encoded)
+	}
+}
+
+func readAnswer(t *testing.T, statusCode int, answer string, into any) {
+	t.Helper()
+	if statusCode < http.StatusMultipleChoices && answer != "" {
+		readJSON(t, []byte(answer), into)
 	}
 }

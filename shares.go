@@ -25,12 +25,30 @@ var (
 	checkInterval  = time.Hour
 )
 
+type linkState string
+
+const (
+	linkPreparing linkState = "preparing"
+	linkLive      linkState = "live"
+	linkRevoking  linkState = "revoking"
+	linkRevoked   linkState = "revoked"
+	linkExpired   linkState = "expired"
+	linkFailed    linkState = "failed"
+)
+
+// Shown for a link, never kept in share-links.json.
+const (
+	linkUploading linkState = "uploading"
+	linkWaiting   linkState = "waiting"
+	linkStale     linkState = "stale"
+)
+
 type shareLink struct {
 	Token     string        `json:"token"`
 	Name      string        `json:"name,omitempty"`
 	Made      time.Time     `json:"made"`
 	Expires   *time.Time    `json:"expires"`
-	State     string        `json:"state"`
+	State     linkState     `json:"state"`
 	Error     string        `json:"error,omitempty"`
 	Ended     *time.Time    `json:"ended,omitempty"`
 	Uncounted bool          `json:"uncounted,omitempty"`
@@ -46,15 +64,15 @@ type viewerCounts struct {
 }
 
 func (link shareLink) expired(now time.Time) bool {
-	return (link.State == "live" || link.State == "preparing") && link.Expires != nil && !link.Expires.After(now)
+	return (link.State == linkLive || link.State == linkPreparing) && link.Expires != nil && !link.Expires.After(now)
 }
 
 func (link shareLink) playing() bool {
-	return link.State == "preparing" || link.State == "live" || link.State == "revoking"
+	return link.State == linkPreparing || link.State == linkLive || link.State == linkRevoking
 }
 
 func (link shareLink) ending(now time.Time) bool {
-	return link.State == "revoking" || link.State == "revoked" || link.State == "expired" || link.expired(now)
+	return link.State == linkRevoking || link.State == linkRevoked || link.State == linkExpired || link.expired(now)
 }
 
 type sharedMoment struct {
@@ -67,25 +85,12 @@ type sharedMoment struct {
 	Links       []shareLink `json:"links"`
 }
 
-type madeFrom struct {
-	SizeBytes int64     `json:"sizeBytes"`
-	Modified  time.Time `json:"modified"`
-}
-
-func stampOf(info fs.FileInfo) madeFrom {
-	return madeFrom{info.Size(), info.ModTime().UTC()}
-}
-
-func (stamp madeFrom) matches(other madeFrom) bool {
-	return stamp.SizeBytes == other.SizeBytes && stamp.Modified.Equal(other.Modified)
-}
-
 type listedLink struct {
 	Token   string        `json:"token"`
 	Name    string        `json:"name,omitempty"`
 	Made    time.Time     `json:"made"`
 	Expires *time.Time    `json:"expires"`
-	State   string        `json:"state"`
+	State   linkState     `json:"state"`
 	Percent int           `json:"percent,omitempty"`
 	Error   string        `json:"error,omitempty"`
 	Address string        `json:"address,omitempty"`
@@ -94,7 +99,7 @@ type listedLink struct {
 }
 
 type copyProgress struct {
-	state   string
+	state   linkState
 	percent int
 }
 
@@ -120,8 +125,8 @@ type unsentCopy struct {
 
 // sharing.mutex is held.
 func (sharing *shares) queueCopy(identity string, inode uint64) {
-	sharing.making[identity] = copyProgress{state: "preparing"}
-	sharing.line.add(save{Share: identity, Inode: inode})
+	sharing.making[identity] = copyProgress{state: linkPreparing}
+	sharing.line.queue(func() { sharing.makeCopy(identity, inode) })
 }
 
 func (sharing *shares) noteReach(failure error) bool {
@@ -133,7 +138,14 @@ func (sharing *shares) noteReach(failure error) bool {
 
 var errNoIdentity = errors.New("not saved by Moments, so it can't be shared")
 
-func newShares(home *os.Root, data string, shareBucket *bucket, line *saves) (*shares, error) {
+func newShares(home *os.Root, data string, line *saves) (*shares, error) {
+	shareBucket, readError := readBucket(data)
+	if readError != nil {
+		slog.Error("sharing isn't set up", "err", readError)
+	}
+	if shareBucket == nil {
+		return nil, nil
+	}
 	sharing := &shares{home: home, data: data, shareBucket: shareBucket, line: line, making: map[string]copyProgress{}, unsent: map[string]unsentCopy{}, cleared: map[string]bool{}, wake: make(chan struct{}, 1)}
 	file := filepath.Join(home.Name(), shareLinksFile)
 	kept, readError := os.ReadFile(file)
@@ -155,9 +167,6 @@ func newShares(home *os.Root, data string, shareBucket *bucket, line *saves) (*s
 	}
 	maps.DeleteFunc(sharing.moments, func(_ string, shared *sharedMoment) bool { return shared == nil })
 	removeHalfWritten(data, ".sharing-")
-	line.mu.Lock()
-	line.makeCopy, line.replaced = sharing.makeCopy, sharing.poke
-	line.mu.Unlock()
 	go func() {
 		checks := time.Tick(checkInterval)
 		var retry <-chan time.Time
@@ -181,6 +190,9 @@ func newShares(home *os.Root, data string, shareBucket *bucket, line *saves) (*s
 }
 
 func (sharing *shares) poke() {
+	if sharing == nil {
+		return
+	}
 	select {
 	case sharing.wake <- struct{}{}:
 	default:
@@ -189,7 +201,7 @@ func (sharing *shares) poke() {
 
 // sharing.mutex is held.
 func (sharing *shares) keep() error {
-	encoded, _ := json.Marshal(sharing.moments) // only strings, times and numbers
+	encoded, _ := json.Marshal(sharing.moments)
 	return writeWhole(filepath.Join(sharing.home.Name(), shareLinksFile), encoded)
 }
 
@@ -202,7 +214,7 @@ func (sharing *shares) keepOrLog() {
 
 func (sharing *shares) add(listed moment, name string, days int) (listedLink, error) {
 	made := time.Now().UTC().Truncate(time.Second)
-	link := shareLink{Token: strings.ToLower(rand.Text()), Name: strings.TrimSpace(name), Made: made, State: "preparing", Expires: expiryAfter(made, days)}
+	link := shareLink{Token: strings.ToLower(rand.Text()), Name: strings.TrimSpace(name), Made: made, State: linkPreparing, Expires: expiryAfter(made, days)}
 	sharing.mutex.Lock()
 	defer sharing.mutex.Unlock()
 	shared, found := sharing.moments[listed.Identity]
@@ -224,6 +236,9 @@ func (sharing *shares) add(listed moment, name string, days int) (listedLink, er
 }
 
 func (sharing *shares) links(identity string) []listedLink {
+	if sharing == nil {
+		return nil
+	}
 	sharing.mutex.Lock()
 	defer sharing.mutex.Unlock()
 	listed := []listedLink{}
@@ -247,9 +262,9 @@ func (sharing *shares) retry(identity, token string) (listedLink, error) {
 	failure := sharing.changeLink(identity, token, func(shared *sharedMoment, index int) error {
 		link := &shared.Links[index]
 		switch {
-		case link.State == "failed":
-			link.State, link.Error = "preparing", ""
-		case link.State != "live" || shared.Failure == "":
+		case link.State == linkFailed:
+			link.State, link.Error = linkPreparing, ""
+		case link.State != linkLive || shared.Failure == "":
 			return errLinkNotFailed
 		}
 		shared.Failure = ""
@@ -261,7 +276,7 @@ func (sharing *shares) retry(identity, token string) (listedLink, error) {
 
 func (sharing *shares) dismiss(identity, token string) error {
 	return sharing.changeLink(identity, token, func(shared *sharedMoment, index int) error {
-		if shared.Links[index].State != "failed" {
+		if shared.Links[index].State != linkFailed {
 			return errLinkNotFailed
 		}
 		shared.Links = slices.Delete(shared.Links, index, index+1)
@@ -276,10 +291,10 @@ func (sharing *shares) revoke(identity, token string) (listedLink, error) {
 		switch {
 		case link.ending(time.Now()):
 			return errLinkEnded
-		case link.State != "live":
+		case link.State != linkLive:
 			return errLinkNotLive
 		}
-		link.State = "revoking"
+		link.State = linkRevoking
 		revoking = sharing.listed(identity, *link)
 		return nil
 	})
@@ -294,7 +309,7 @@ func (sharing *shares) change(identity, token string, name *string, days *int) (
 		switch {
 		case link.ending(now):
 			return errLinkEnded
-		case days != nil && link.State != "live":
+		case days != nil && link.State != linkLive:
 			return errLinkNotLive
 		}
 		if name != nil {
@@ -347,18 +362,18 @@ func (sharing *shares) listed(identity string, link shareLink) listedLink {
 	progress, making := sharing.making[identity]
 	_, unsent := sharing.unsent[identity]
 	switch {
-	case link.State == "live" && sharing.moments[identity].Failure != "":
-		view.State, view.Error = "stale", sharing.moments[identity].Failure
-	case link.State != "preparing":
+	case link.State == linkLive && sharing.moments[identity].Failure != "":
+		view.State, view.Error = linkStale, sharing.moments[identity].Failure
+	case link.State != linkPreparing:
 	case making:
 		view.State, view.Percent = progress.state, progress.percent
 	case sharing.unreached || unsent:
-		view.State = "waiting"
+		view.State = linkWaiting
 	}
 	if link.expired(time.Now()) {
-		view.State, view.Ended = "expired", link.Expires
+		view.State, view.Ended = linkExpired, link.Expires
 	}
-	if view.State == "live" || view.State == "stale" {
+	if view.State == linkLive || view.State == linkStale {
 		view.Address = "https://" + sharing.shareBucket.hostname + "/" + link.Token
 	}
 	return view
@@ -370,56 +385,29 @@ type linkRecord struct {
 	Copy    string     `json:"copy"`
 }
 
+type waitingLink struct {
+	identity string
+	inode    uint64
+	token    string
+	record   linkRecord
+	counts   *viewerCounts
+}
+
+type endingLink struct{ identity, token string }
+
 func (sharing *shares) pass() bool {
 	sharing.passing.Lock()
 	defer sharing.passing.Unlock()
-	type waitingLink struct {
-		identity string
-		inode    uint64
-		token    string
-		record   linkRecord
-		counts   *viewerCounts
-	}
-	type endingLink struct{ identity, token string }
-	var waiting []waitingLink
-	var ending []endingLink
-	var unmade []waitingLink
 	callContext, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	library, listError, wentThrough := sharing.endGone(callContext)
 	retrimming := sharing.line.retrimming()
 	now := time.Now()
 	sharing.mutex.Lock()
-	for identity, shared := range sharing.moments {
-		_, queued := sharing.making[identity]
-		listed, found := sharedFile(library, identity, shared.MadeOnInode)
-		changed := shared.MadeFrom != nil && found && !listed.stamp.matches(*shared.MadeFrom)
-		current := shared.Copy != "" && !queued && !retrimming[identity] && !changed
-		held := sharing.unsent[identity].after.After(now)
-		live := slices.ContainsFunc(shared.Links, func(link shareLink) bool { return link.State == "live" && !link.expired(now) })
-		switch {
-		case !changed || queued || shared.Failure != "" || !live:
-		case held:
-			wentThrough = false
-		default:
-			unmade = append(unmade, waitingLink{identity: identity, inode: shared.MadeOnInode, token: shared.Links[0].Token})
-		}
-		for _, link := range shared.Links {
-			switch {
-			case link.State == "revoking" || link.expired(now) || link.Uncounted:
-				ending = append(ending, endingLink{identity, link.Token})
-			case link.State == "live" || link.State == "preparing" && current:
-				waiting = append(waiting, waitingLink{identity, shared.MadeOnInode, link.Token, linkRecord{Expires: link.Expires, Copy: shared.Copy}, link.Counts})
-			case link.State != "preparing" || queued:
-			case held:
-				wentThrough = false
-			default:
-				unmade = append(unmade, waitingLink{identity: identity, inode: shared.MadeOnInode, token: link.Token})
-			}
-		}
-	}
+	waiting, ending, unmade, sortedThrough := sharing.sortLinks(library, retrimming, now)
 	unreached := sharing.unreached
 	sharing.mutex.Unlock()
+	wentThrough = sortedThrough && wentThrough
 	if len(unmade) > 0 && unreached {
 		if _, headError := sharing.shareBucket.has(callContext, "links/"+unmade[0].token); !sharing.noteReach(headError) {
 			slog.Error("can't reach the share bucket", "err", headError)
@@ -458,10 +446,10 @@ func (sharing *shares) pass() bool {
 				continue
 			}
 			sharing.updateLink(pending.identity, pending.token, func(link *shareLink) bool {
-				if link.State != "preparing" {
+				if link.State != linkPreparing {
 					return false
 				}
-				link.State = "live"
+				link.State = linkLive
 				return true
 			})
 		}
@@ -469,14 +457,74 @@ func (sharing *shares) pass() bool {
 	return sharing.removeUnplayedCopies(callContext, unpointed) && wentThrough
 }
 
+// sharing.mutex is held.
+func (sharing *shares) sortLinks(library []moment, retrimming map[string]bool, now time.Time) (waiting []waitingLink, ending []endingLink, unmade []waitingLink, wentThrough bool) {
+	wentThrough = true
+	for identity, shared := range sharing.moments {
+		_, queued := sharing.making[identity]
+		listed, found := sharedFile(library, identity, shared.MadeOnInode)
+		changed := shared.MadeFrom != nil && found && !listed.stamp.matches(*shared.MadeFrom)
+		current := shared.Copy != "" && !queued && !retrimming[identity] && !changed
+		held := sharing.unsent[identity].after.After(now)
+		live := slices.ContainsFunc(shared.Links, func(link shareLink) bool { return link.State == linkLive && !link.expired(now) })
+		switch {
+		case !changed || queued || shared.Failure != "" || !live:
+		case held:
+			wentThrough = false
+		default:
+			unmade = append(unmade, waitingLink{identity: identity, inode: shared.MadeOnInode, token: shared.Links[0].Token})
+		}
+		for _, link := range shared.Links {
+			switch {
+			case link.State == linkRevoking || link.expired(now) || link.Uncounted:
+				ending = append(ending, endingLink{identity, link.Token})
+			case link.State == linkLive || link.State == linkPreparing && current:
+				waiting = append(waiting, waitingLink{identity, shared.MadeOnInode, link.Token, linkRecord{Expires: link.Expires, Copy: shared.Copy}, link.Counts})
+			case link.State != linkPreparing || queued:
+			case held:
+				wentThrough = false
+			default:
+				unmade = append(unmade, waitingLink{identity: identity, inode: shared.MadeOnInode, token: link.Token})
+			}
+		}
+	}
+	return waiting, ending, unmade, wentThrough
+}
+
 var errSharedUnreached = errors.New("not deleted: Cloudflare can't be reached, so its share links would keep playing")
 
-func (sharing *shares) endAll(requestContext context.Context, identity string) error {
+func (sharing *shares) endAll(callContext context.Context, identity string) error {
+	if sharing == nil {
+		return nil
+	}
 	sharing.passing.Lock()
 	defer sharing.passing.Unlock()
-	callContext, cancel := context.WithTimeout(requestContext, 30*time.Second)
+	endingContext, cancel := context.WithTimeout(callContext, 30*time.Second)
 	defer cancel()
-	return sharing.endLinksOf(callContext, identity)
+	return sharing.endLinksOf(endingContext, identity)
+}
+
+func deleteShared(callContext context.Context, home *os.Root, data string, line *saves, sharing *shares, title string) error {
+	library, listError := listLibrary(callContext, home, data)
+	if listError != nil {
+		return listError
+	}
+	index := slices.IndexFunc(library, func(listed moment) bool { return listed.Title == title })
+	if index < 0 {
+		return errNoMoment
+	}
+	held := holdsMoment(library, title)
+	deleteError := line.unless(held, errHeldByRetrim, func() error { return nil })
+	if deleteError == nil && library[index].Identity != "" {
+		deleteError = sharing.endAll(callContext, library[index].Identity)
+	}
+	if deleteError == nil {
+		deleteError = line.unless(held, errHeldByRetrim, func() error { return deleteMoment(home, data, library[index]) })
+	}
+	if deleteError == nil {
+		sharing.poke()
+	}
+	return deleteError
 }
 
 // sharing.passing is held.
@@ -505,11 +553,11 @@ func (sharing *shares) endLinksOf(callContext context.Context, identity string) 
 	defer sharing.mutex.Unlock()
 	shared, ended := sharing.moments[identity], now.UTC().Truncate(time.Second)
 	shared.Links = slices.DeleteFunc(shared.Links, func(link shareLink) bool {
-		return link.State == "preparing" && slices.Contains(tokens, link.Token)
+		return link.State == linkPreparing && slices.Contains(tokens, link.Token)
 	})
 	for index := range shared.Links {
-		if link := &shared.Links[index]; slices.Contains(tokens, link.Token) && (link.State == "live" || link.State == "revoking") {
-			link.State, link.Ended, link.Uncounted = "revoked", &ended, true
+		if link := &shared.Links[index]; slices.Contains(tokens, link.Token) && (link.State == linkLive || link.State == linkRevoking) {
+			link.State, link.Ended, link.Uncounted = linkRevoked, &ended, true
 		}
 	}
 	sharing.keepOrLog()
@@ -530,16 +578,23 @@ func (sharing *shares) endGone(callContext context.Context) (library []moment, l
 	if len(identities) == 0 {
 		return nil, nil, true
 	}
-	library, listError = listLibrary(callContext, sharing.home, sharing.data)
-	unread := slices.ContainsFunc(library, func(listed moment) bool { return listed.unread })
-	if _, statError := sharing.home.Stat("Moments"); listError != nil || statError != nil || unread {
-		return library, listError, true
+	// A Moment renamed during a listing is in it under neither name, so only one missing from two listings is gone.
+	for range 2 {
+		library, listError = listLibrary(callContext, sharing.home, sharing.data)
+		unread := slices.ContainsFunc(library, func(listed moment) bool { return listed.unread })
+		if _, statError := sharing.home.Stat("Moments"); listError != nil || statError != nil || unread {
+			return library, listError, true
+		}
+		identities = slices.DeleteFunc(identities, func(identity string) bool {
+			return slices.ContainsFunc(library, func(listed moment) bool { return listed.Identity == identity })
+		})
+		if len(identities) == 0 {
+			return library, nil, true
+		}
 	}
 	wentThrough = true
 	for _, identity := range identities {
-		if !slices.ContainsFunc(library, func(listed moment) bool { return listed.Identity == identity }) {
-			wentThrough = sharing.endLinksOf(callContext, identity) == nil && wentThrough
-		}
+		wentThrough = sharing.endLinksOf(callContext, identity) == nil && wentThrough
 	}
 	return library, nil, wentThrough
 }
@@ -580,9 +635,9 @@ func (sharing *shares) check() {
 		playing := false
 		for _, link := range shared.Links {
 			switch {
-			case link.State == "live" && !link.expired(now):
+			case link.State == linkLive && !link.expired(now):
 				live, playing = true, true
-			case (link.State == "revoked" || link.State == "expired") && !link.Uncounted && !sharing.cleared[link.Token]:
+			case (link.State == linkRevoked || link.State == linkExpired) && !link.Uncounted && !sharing.cleared[link.Token]:
 				ended = append(ended, link.Token)
 			}
 		}
@@ -631,10 +686,10 @@ func (sharing *shares) end(callContext context.Context, identity, token string) 
 	sharing.updateLink(identity, token, func(link *shareLink) bool {
 		ended := time.Now().UTC().Truncate(time.Second)
 		switch {
-		case link.State == "revoking":
-			link.State = "revoked"
+		case link.State == linkRevoking:
+			link.State = linkRevoked
 		case link.expired(time.Now()):
-			link.State, ended = "expired", *link.Expires
+			link.State, ended = linkExpired, *link.Expires
 		default:
 			return false
 		}
@@ -660,7 +715,6 @@ func (sharing *shares) end(callContext context.Context, identity, token string) 
 	return true
 }
 
-// readCounts is nil, with no error, for a link never played or counts that don't decode.
 func (sharing *shares) readCounts(callContext context.Context, token string) (*viewerCounts, error) {
 	stored, getError := sharing.shareBucket.get(callContext, "counts/"+token)
 	switch {
@@ -677,7 +731,6 @@ func (sharing *shares) readCounts(callContext context.Context, token string) (*v
 	return counts, nil
 }
 
-// An identity of "" fetches every Moment's live links.
 func (sharing *shares) fetchCounts(callContext context.Context, identity string) {
 	type liveLink struct{ identity, token string }
 	var live []liveLink
@@ -688,7 +741,7 @@ func (sharing *shares) fetchCounts(callContext context.Context, identity string)
 			continue
 		}
 		for _, link := range shared.Links {
-			if link.State == "live" && !link.expired(now) {
+			if link.State == linkLive && !link.expired(now) {
 				live = append(live, liveLink{sharedIdentity, link.Token})
 			}
 		}
@@ -704,7 +757,7 @@ func (sharing *shares) fetchCounts(callContext context.Context, identity string)
 			continue
 		}
 		sharing.updateLink(link.identity, link.token, func(kept *shareLink) bool {
-			if kept.State != "live" {
+			if kept.State != linkLive {
 				return false
 			}
 			kept.Counts = counts
@@ -726,8 +779,8 @@ func (sharing *shares) updateLink(identity, token string, change func(link *shar
 // An unpointed Moment has a record not yet put, which may still name the copy it is removing.
 func (sharing *shares) removeUnplayedCopies(callContext context.Context, unpointed map[string]bool) bool {
 	type removal struct {
-		shared *sharedMoment
-		name   string
+		kept *string
+		name string
 	}
 	var removals []removal
 	sharing.mutex.Lock()
@@ -738,7 +791,10 @@ func (sharing *shares) removeUnplayedCopies(callContext context.Context, unpoint
 			sharing.keepOrLog()
 		}
 		if shared.Removing != "" && !unpointed[identity] {
-			removals = append(removals, removal{shared, shared.Removing})
+			removals = append(removals, removal{&shared.Removing, shared.Removing})
+		}
+		if _, queued := sharing.making[identity]; shared.Sending != "" && !playing && !queued {
+			removals = append(removals, removal{&shared.Sending, shared.Sending})
 		}
 	}
 	sharing.mutex.Unlock()
@@ -750,8 +806,8 @@ func (sharing *shares) removeUnplayedCopies(callContext context.Context, unpoint
 			continue
 		}
 		sharing.mutex.Lock()
-		if removal.shared.Removing == removal.name {
-			removal.shared.Removing = ""
+		if *removal.kept == removal.name {
+			*removal.kept = ""
 			sharing.keepOrLog()
 		}
 		sharing.mutex.Unlock()
@@ -779,37 +835,37 @@ func sharedFile(library []moment, identity string, inode uint64) (moment, bool) 
 	return library[index], true
 }
 
-func (sharing *shares) makeCopy(pending save) {
-	copyName, from, makeError := sharing.sendCopy(pending.Share, pending.Inode)
+func (sharing *shares) makeCopy(identity string, inode uint64) {
+	copyName, from, makeError := sharing.sendCopy(identity, inode)
 	// Held so a pass can't remove the copy replaced while it still puts records naming it.
 	sharing.passing.Lock()
 	defer sharing.passing.Unlock()
 	sharing.mutex.Lock()
 	defer sharing.mutex.Unlock()
-	delete(sharing.making, pending.Share)
-	shared := sharing.moments[pending.Share]
+	delete(sharing.making, identity)
+	shared := sharing.moments[identity]
 	if !errors.Is(makeError, errNotSent) {
-		delete(sharing.unsent, pending.Share)
+		delete(sharing.unsent, identity)
 	}
 	switch {
 	case errors.Is(makeError, errNotSent):
 		slog.Error("can't send a share copy", "err", makeError)
-		delay := min(max(2*sharing.unsent[pending.Share].delay, 30*time.Second), time.Hour)
-		sharing.unsent[pending.Share] = unsentCopy{delay, time.Now().Add(delay)}
+		delay := min(max(2*sharing.unsent[identity].delay, 30*time.Second), time.Hour)
+		sharing.unsent[identity] = unsentCopy{delay, time.Now().Add(delay)}
 		sharing.unreached = true
 		sharing.poke()
 		return
 	case errors.Is(makeError, errDropped):
 	case makeError != nil:
 		slog.Error("can't make a share copy", "err", makeError)
-		lines := strings.Split(strings.TrimSpace(makeError.Error()), "\n")
+		shown := lastLine(makeError)
 		for index := range shared.Links {
-			if shared.Links[index].State == "preparing" {
-				shared.Links[index].State, shared.Links[index].Error = "failed", lines[len(lines)-1]
+			if shared.Links[index].State == linkPreparing {
+				shared.Links[index].State, shared.Links[index].Error = linkFailed, shown
 			}
 		}
 		if shared.Copy != "" {
-			shared.Failure = lines[len(lines)-1]
+			shared.Failure = shown
 		}
 	default:
 		if shared.Copy != "" {
@@ -840,7 +896,7 @@ func (sharing *shares) sendCopy(identity string, inode uint64) (copyName string,
 	if !found {
 		return "", madeFrom{}, errors.New("the Moment shared is gone")
 	}
-	opened, openError := openMoment(sharing.home, listed.Title)
+	opened, openError := sharing.home.Open(filepath.Join("Moments", listed.file))
 	if openError != nil {
 		return "", madeFrom{}, openError
 	}
@@ -853,17 +909,10 @@ func (sharing *shares) sendCopy(identity string, inode uint64) (copyName string,
 	if readError != nil {
 		return "", madeFrom{}, readError
 	}
-	report := func(state string) func(int) {
-		return func(percent int) {
-			sharing.mutex.Lock()
-			defer sharing.mutex.Unlock()
-			sharing.making[identity] = copyProgress{state, percent}
-		}
-	}
 	name := strings.ToLower(rand.Text())
 	file := filepath.Join(sharing.data, ".sharing-"+name+".mp4")
 	defer os.Remove(file)
-	if copyError := copyToShare(callContext, opened, probed, file, report("preparing")); copyError != nil {
+	if copyError := copyToShare(callContext, opened, probed, file, sharing.reportProgress(identity, linkPreparing)); copyError != nil {
 		return "", madeFrom{}, copyError
 	}
 	poster, grabError := grabFrame(callContext, opened, 0, 1200)
@@ -885,7 +934,7 @@ func (sharing *shares) sendCopy(identity string, inode uint64) (copyName string,
 	if sendingError := sharing.replaceSending(callContext, identity, name); sendingError != nil {
 		return "", madeFrom{}, fmt.Errorf("%w: %w", errNotSent, sendingError)
 	}
-	reportUpload := report("uploading")
+	reportUpload := sharing.reportProgress(identity, linkUploading)
 	reportUpload(0)
 	if putError := sharing.shareBucket.put(callContext, "copies/"+name+".mp4", copyFile, copyInfo.Size(), "video/mp4", func(sentBytes int64) {
 		reportUpload(int(sentBytes * 100 / max(copyInfo.Size(), 1)))
@@ -896,6 +945,17 @@ func (sharing *shares) sendCopy(identity string, inode uint64) (copyName string,
 		return "", madeFrom{}, fmt.Errorf("%w: %w", errNotSent, putError)
 	}
 	return name, stampOf(momentInfo), nil
+}
+
+func (sharing *shares) reportProgress(identity string, state linkState) func(int) {
+	return func(percent int) {
+		sharing.mutex.Lock()
+		defer sharing.mutex.Unlock()
+		// A PUT's body can be read after the PUT returns, so a report may come once makeCopy is done.
+		if _, queued := sharing.making[identity]; queued {
+			sharing.making[identity] = copyProgress{state, percent}
+		}
+	}
 }
 
 // The name is kept before its first byte goes up, as the bucket is never listed.
@@ -917,7 +977,7 @@ func (sharing *shares) replaceSending(callContext context.Context, identity, nam
 
 func videoFits(video probedStream) bool {
 	return video.Codec == "h264" && avcProfiles[video.Profile] && video.PixelFormat == "yuv420p" && !hdrTransfers[video.Transfer] &&
-		video.Width <= 1920 && video.Height <= 1080 && 1/video.frameLength() <= 30.01 && video.BitRate <= 20_000_000
+		video.Width <= 1920 && video.Height <= 1080 && 1/video.frameLengthSeconds() <= 30.01 && video.BitRate <= 20_000_000
 }
 
 func audioFits(audio probedStream) bool {
@@ -928,13 +988,12 @@ func shareVideoFilters(video probedStream) string {
 	scale := min(1, 1920/float64(video.Width), 1080/float64(video.Height))
 	width, height := int(float64(video.Width)*scale)/2*2, int(float64(video.Height)*scale)/2*2
 	var filters string
-	if rate := 1 / video.frameLength(); rate > 30.01 {
+	if rate := 1 / video.frameLengthSeconds(); rate > 30.01 {
 		for rate > 30.01 {
 			rate /= 2
 		}
 		filters = "fps=" + strconv.FormatFloat(rate, 'f', -1, 64) + ","
 	}
-	// hwupload uploads frames the GPU couldn't decode, such as H.264 High 10.
 	if hdrTransfers[video.Transfer] {
 		return filters + fmt.Sprintf("format=p010le|vaapi,hwupload,scale_vaapi=w=%d:h=%d:mode=default:format=p010,hwdownload,format=p010le,", width, height) +
 			toneMap(video.Transfer) + ",format=nv12,hwupload"
@@ -942,9 +1001,9 @@ func shareVideoFilters(video probedStream) string {
 	return filters + fmt.Sprintf("format=nv12|vaapi,hwupload,scale_vaapi=w=%d:h=%d:mode=default:format=nv12", width, height)
 }
 
-func copyToShare(copyContext context.Context, opened *os.File, probed source, file string, progress func(int)) error {
+func copyToShare(callContext context.Context, opened *os.File, probed source, file string, progress func(int)) error {
 	if probed.video == nil {
-		return errors.New("it has no video")
+		return errNoVideoStream
 	}
 	arguments := []string{"-nostdin", "-v", "error"}
 	videoOptions := []string{"-c:v", "copy"}
@@ -961,17 +1020,17 @@ func copyToShare(copyContext context.Context, opened *os.File, probed source, fi
 	audioMap, audioOptions := "1:a:0", []string{"-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "256k"}
 	switch {
 	case probed.audio == nil:
-		arguments = append(arguments, "-f", "lavfi", "-t", strconv.FormatFloat(probed.duration, 'f', -1, 64), "-i", "anullsrc=r=48000:cl=stereo")
+		arguments = append(arguments, "-f", "lavfi", "-t", strconv.FormatFloat(probed.durationSeconds, 'f', -1, 64), "-i", "anullsrc=r=48000:cl=stereo")
 	case audioFits(*probed.audio):
 		audioMap, audioOptions = fmt.Sprint("0:", probed.audio.Index), []string{"-c:a", "copy"}
 	default:
 		audioMap = fmt.Sprint("0:", probed.audio.Index)
 	}
 	muxingOptions := []string{"-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-write_tmcd", "0", "-movflags", "+faststart", "-f", "mp4", "-y"}
-	command := exec.CommandContext(copyContext, "ffmpeg", slices.Concat(arguments,
+	command := exec.CommandContext(callContext, "ffmpeg", slices.Concat(arguments,
 		[]string{"-map", fmt.Sprint("0:", probed.video.Index)}, videoOptions, []string{"-map", audioMap}, audioOptions,
 		[]string{"-progress", "pipe:1", "-stats_period", "0.1"}, muxingOptions, []string{"file:" + encodedFile})...)
-	command.ExtraFiles, command.Stdout = []*os.File{opened}, &progressLines{length: probed.duration, report: progress}
+	command.ExtraFiles, command.Stdout = []*os.File{opened}, &progressLines{lengthSeconds: probed.durationSeconds, report: progress}
 	if converting {
 		defer os.Remove(encodedFile)
 	}
@@ -979,6 +1038,6 @@ func copyToShare(copyContext context.Context, opened *os.File, probed source, fi
 		return encodeError
 	}
 	// An encoder names itself in the MP4's sample entry, which only a stream copy leaves blank.
-	return runFFmpeg(exec.CommandContext(copyContext, "ffmpeg", slices.Concat([]string{"-nostdin", "-v", "error", "-i", "file:" + encodedFile, "-map", "0", "-c", "copy"},
+	return runFFmpeg(exec.CommandContext(callContext, "ffmpeg", slices.Concat([]string{"-nostdin", "-v", "error", "-i", "file:" + encodedFile, "-map", "0", "-c", "copy"},
 		muxingOptions, []string{"file:" + file})...))
 }

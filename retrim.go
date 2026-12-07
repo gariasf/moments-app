@@ -33,25 +33,7 @@ var (
 	errHeldByRetrim    = errors.New("the Moment can be deleted after its re-trim")
 )
 
-func listedMoment(callContext context.Context, home *os.Root, data string, matches func(moment) bool) (moment, string, error) {
-	library, listError := listLibrary(callContext, home, data)
-	if listError != nil {
-		return moment{}, "", listError
-	}
-	index := slices.IndexFunc(library, matches)
-	if index < 0 {
-		return moment{}, "", fs.ErrNotExist
-	}
-	path, findError := findMoment(home, library[index].Title)
-	return library[index], path, findError
-}
-
-func byTitle(title string) func(moment) bool {
-	return func(listed moment) bool { return listed.Title == title }
-}
-
 func replacedIn(library []moment, planned save) (moment, bool) {
-	// The inode tells apart two files with the same instant, and follows a rename.
 	index := slices.IndexFunc(library, func(listed moment) bool {
 		return planned.Replaces != "" && listed.Identity == planned.Replaces && listed.inode == planned.Inode
 	})
@@ -77,18 +59,18 @@ func replacedMoment(callContext context.Context, home *os.Root, data string, pla
 	if !found {
 		return moment{}, "", errMomentGone
 	}
-	path, findError := findMoment(home, listed.Title)
-	if errors.Is(findError, fs.ErrNotExist) {
+	path := filepath.Join("Moments", listed.file)
+	if _, statError := home.Stat(path); errors.Is(statError, fs.ErrNotExist) {
 		return moment{}, "", errMomentGone
 	}
-	return listed, path, findError
+	return listed, path, nil
 }
 
 func opensOn(callContext context.Context, home *os.Root, data string, listed moment, path string) opening {
 	if sourceStillThere(callContext, home, data, listed) {
 		return opening{listed.SourcePath, listed.Start, listed.End}
 	}
-	return opening{path, 0, listed.Length}
+	return opening{path, 0, listed.LengthSeconds}
 }
 
 func sourceStillThere(callContext context.Context, home *os.Root, data string, listed moment) bool {
@@ -98,15 +80,15 @@ func sourceStillThere(callContext context.Context, home *os.Root, data string, l
 	}
 	defer opened.Close()
 	probed, readError := readSource(callContext, opened)
-	if readError != nil || probed.duration < listed.End-markToleranceSeconds || listed.AudioTrack != nil && *listed.AudioTrack >= len(probed.tracks) {
+	if readError != nil || probed.durationSeconds < listed.End-markToleranceSeconds || listed.AudioTrack != nil && (*listed.AudioTrack < 0 || *listed.AudioTrack >= len(probed.tracks)) {
 		return false
 	}
 	found, framesError := framesAround(callContext, opened, listed.Start, listed.Start)
 	return framesError == nil && math.Abs(found.Keyframes[0]-listed.Start) < keyframeToleranceSeconds
 }
 
-func planRetrim(callContext context.Context, home *os.Root, data, title string, marks opening) (save, error) {
-	listed, path, findError := listedMoment(callContext, home, data, byTitle(title))
+func planRetrim(callContext context.Context, home *os.Root, data string, library []moment, title string, marks opening) (save, error) {
+	listed, path, findError := titledIn(library, title)
 	switch {
 	case findError != nil:
 		return save{}, findError
@@ -138,6 +120,25 @@ func planRetrim(callContext context.Context, home *os.Root, data, title string, 
 	return planned, nil
 }
 
+func queueRetrim(callContext context.Context, home *os.Root, data string, line *saves, title string, marks opening) (save, error) {
+	library, listError := listLibrary(callContext, home, data)
+	if listError != nil {
+		return save{}, listError
+	}
+	planned, planError := planRetrim(callContext, home, data, library, title, marks)
+	if planError != nil {
+		return save{}, planError
+	}
+	var added save
+	if heldError := line.unless(holdsMoment(library, planned.Title), errRetrimOnItsWay, func() error {
+		added = line.appendSave(planned)
+		return nil
+	}); heldError != nil {
+		return save{}, heldError
+	}
+	return added, nil
+}
+
 func checkRetrim(callContext context.Context, home *os.Root, data string, planned save) (replaced moment, cutFrom string, failure error) {
 	listed, path, findError := replacedMoment(callContext, home, data, planned)
 	if findError != nil {
@@ -165,6 +166,7 @@ func replaceMoment(callContext context.Context, home *os.Root, data, file string
 	if renameError := os.Rename(file, filepath.Join(home.Name(), path)); renameError != nil {
 		return renameError
 	}
+	syncFolderOf(filepath.Join(home.Name(), path))
 	os.Remove(filepath.Join(data, "cache", posterName(old)))
 	return nil
 }

@@ -26,11 +26,11 @@
 	<body>
 		<iframe id="app" title="Moments"></iframe>
 		<script type="module">
-			const params = new URLSearchParams(location.search);
-			const title = params.get(params.get("engine"));
-			const loopsBeforeHiding = Number(params.get("loopsBeforeHiding"));
-			const loopsBeforeClosing = Number(params.get("loopsBeforeClosing"));
-			const hiddenMs = Number(params.get("hiddenMs"));
+			const parameters = new URLSearchParams(location.search);
+			const title = parameters.get(parameters.get("engine"));
+			const loopsBeforeHiding = Number(parameters.get("loopsBeforeHiding"));
+			const loopsBeforeClosing = Number(parameters.get("loopsBeforeClosing"));
+			const hiddenMs = Number(parameters.get("hiddenMs"));
 			const frame = document.getElementById("app");
 			const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 

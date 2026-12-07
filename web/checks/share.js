@@ -58,7 +58,6 @@ addEventListener("DOMContentLoaded", async () => {
 		reported = { playedSeconds, loops: watchedLoops };
 	});
 	const hideWhile = async (whileHidden) => {
-		// As iOS does on lock, which may come before the page hears it is hidden.
 		if (!video.muted) video.pause();
 		await callRunner("setHidden", true);
 		await until(() => document.hidden, "the page hidden", 5_000);

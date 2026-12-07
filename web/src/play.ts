@@ -1,3 +1,5 @@
+import type { Moment } from "./api.ts";
+
 type Audience = "watched" | "listened" | "dropped";
 
 export type Play = {
@@ -20,6 +22,25 @@ export type VideoClock = {
 	pictureInPicture: boolean;
 	airPlay: boolean;
 };
+
+export type MomentElement = HTMLMediaElement & {
+	webkitPresentationMode?: string;
+	webkitCurrentPlaybackTargetIsWireless?: boolean;
+};
+
+export const clockOf = (
+	element: MomentElement,
+	page: Pick<Document, "hidden" | "pictureInPictureElement">,
+): VideoClock => ({
+	timeSeconds: element.currentTime,
+	durationSeconds: element.duration,
+	visible: !page.hidden,
+	muted: element.muted,
+	pictureInPicture:
+		page.pictureInPictureElement === element ||
+		element.webkitPresentationMode === "picture-in-picture",
+	airPlay: element.webkitCurrentPlaybackTargetIsWireless === true,
+});
 
 const audienceOf = (clock: VideoClock): Audience =>
 	clock.visible || clock.pictureInPicture || clock.airPlay
@@ -75,6 +96,13 @@ export function timeUpdate(play: Play, clock: VideoClock): Play {
 	};
 }
 
+export function tick(play: Play, clock: VideoClock, started: string) {
+	const counted = timeUpdate(play, clock);
+	return counted.ended
+		? { ended: counted, counting: beginPlay(clock, started, play.queue) }
+		: { counting: counted };
+}
+
 export function reachEnd(play: Play, clock: VideoClock): Play {
 	const counted = timeUpdate(play, clock);
 	return {
@@ -121,10 +149,16 @@ const roundedToMilliseconds = (seconds: number) =>
 	Math.round(seconds * 1000) / 1000;
 
 export function report(
-	play: Play,
-	moment: { identity: string; title: string; sourceName?: string },
+	play: Play | undefined,
+	moment: Pick<Moment, "title" | "sourceName" | "identity">,
 	device: DeviceKind,
 ) {
+	if (
+		!play ||
+		!moment.identity ||
+		play.watchedSeconds + play.listenedSeconds + play.loops === 0
+	)
+		return undefined;
 	return {
 		moment: moment.identity,
 		started: play.started,
@@ -137,3 +171,9 @@ export function report(
 		device,
 	};
 }
+
+export const queueIndexAfter = (
+	index: number,
+	offset: number,
+	queueLength: number,
+) => (index + offset + queueLength) % queueLength;
